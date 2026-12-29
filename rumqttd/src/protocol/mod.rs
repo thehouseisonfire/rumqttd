@@ -654,6 +654,12 @@ pub enum Error {
 }
 
 pub trait Protocol {
+    /// Session lifetime in seconds when CONNECT omits Session Expiry Interval.
+    /// MQTT 3.1.1 ties persistence to Clean Session.
+    fn default_session_expiry_interval(&self, clean: bool) -> u32 {
+        if clean { 0 } else { u32::MAX }
+    }
+
     fn read_mut(&mut self, stream: &mut BytesMut, max_size: usize) -> Result<Packet, Error>;
     fn write(&self, packet: Packet, write: &mut BytesMut) -> Result<usize, Error>;
 }

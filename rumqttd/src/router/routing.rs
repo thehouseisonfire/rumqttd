@@ -1,12 +1,12 @@
+use super::wills::{PendingWills, Will};
 use crate::protocol::{
-    ConnAck, ConnAckProperties, ConnectReturnCode, Disconnect, DisconnectReasonCode, LastWill,
-    LastWillProperties, Packet, PingResp, PubAck, PubAckReason, PubComp, PubCompReason, PubRec,
-    PubRecReason, PubRel, PubRelReason, Publish, PublishProperties, QoS, SubAck,
-    SubscribeReasonCode, UnsubAck, UnsubAckReason,
+    ConnAck, ConnAckProperties, ConnectReturnCode, Disconnect, DisconnectReasonCode, Packet,
+    PingResp, PubAck, PubAckReason, PubRec, PubRecReason, PubRel, PubRelReason, Publish,
+    PublishProperties, QoS, SubAck, SubscribeReasonCode, UnsubAck, UnsubAckReason,
 };
+use crate::router::Forward;
 use crate::router::alertlog::alert;
 use crate::router::scheduler::{PauseReason, Tracker};
-use crate::router::{ConnectionEvents, Forward};
 use crate::*;
 use flume::{Receiver, RecvError, Sender, TryRecvError, bounded};
 use rumqttd_store::Position;
@@ -14,14 +14,14 @@ use slab::Slab;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::Utf8Error;
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
 
 use super::alertlog::{Alert, AlertLog};
-use super::graveyard::Graveyard;
+use super::graveyard::{Graveyard, SessionState};
 use super::iobufs::{Incoming, Outgoing};
-use super::logs::{AckLog, DataLog};
+use super::logs::{AckLog, DataLog, PublishData};
 use super::scheduler::{ScheduleReason, Scheduler};
 use super::shared_subs::SharedGroup;
 use super::{
@@ -36,8 +36,6 @@ pub enum RouterError {
     #[cfg(feature = "validate-tenant-prefix")]
     #[error("Bad Tenant")]
     BadTenant(String, String),
-    #[error("No matching filters to topic {0}")]
-    NoMatchingFilters(String),
     #[error("Invalid filter prefix {0}")]
     InvalidFilterPrefix(Filter),
     #[error("Invalid client_id {0}")]
@@ -49,11 +47,13 @@ pub enum RouterError {
 // TODO: set this to some appropriate value
 const TOPIC_ALIAS_MAX: u16 = 4096;
 
+pub(crate) struct RouterHandle {
+    pub tx: Sender<(ConnectionId, Event)>,
+    pub stopped: Receiver<()>,
+}
+
 pub struct Router {
     id: RouterId,
-    /// Id of this router. Used to index native commitlog to store data from
-    /// local connections
-    config: RouterConfig,
     /// Saved state of dead persistent connections
     graveyard: Graveyard,
     /// List of MetersLink's senders
@@ -84,66 +84,102 @@ pub struct Router {
     router_meters: RouterMeter,
     /// Buffer for cache exchange of incoming packets
     cache: Option<VecDeque<Packet>>,
-    /// Shared subscriptions map <group-name, group>
+    /// Each complete $share/<group>/<filter> has a distinct cursor.
     shared_subscriptions: HashMap<String, SharedGroup>,
-    /// Will messages per client_id
-    last_wills: HashMap<String, (LastWill, Option<LastWillProperties>)>,
+    pending_wills: PendingWills,
 }
 
 impl Router {
+    /// Creates a router. Panics on invalid limits. Use [Self::try_new] for external configuration.
     pub fn new(router_id: RouterId, config: RouterConfig) -> Router {
-        let meters = Slab::with_capacity(10);
-        let alerts = Slab::with_capacity(10);
-        let connections = Slab::with_capacity(config.max_connections);
-        let ibufs = Slab::with_capacity(config.max_connections);
-        let obufs = Slab::with_capacity(config.max_connections);
-        let ackslog = Slab::with_capacity(config.max_connections);
+        Self::try_new(router_id, config).expect("invalid router configuration")
+    }
 
+    /// Validates all limits, including those for filters created on demand.
+    pub fn try_new(router_id: RouterId, config: RouterConfig) -> std::io::Result<Self> {
+        if config.max_connections == 0 || config.max_outgoing_packet_count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "max_connections and max_outgoing_packet_count must be positive",
+            ));
+        }
+        let datalog = DataLog::new(config)?;
         let router_metrics = RouterMeter {
             router_id,
             ..RouterMeter::default()
         };
 
-        let max_connections = config.max_connections;
-        Router {
+        Ok(Self {
             id: router_id,
-            config: config.clone(),
             graveyard: Graveyard::new(),
-            meters,
-            alerts,
-            connections,
+            meters: Slab::new(),
+            alerts: Slab::new(),
+            connections: Slab::new(),
             connection_map: Default::default(),
             subscription_map: Default::default(),
-            ibufs,
-            obufs,
-            datalog: DataLog::new(config.clone()).unwrap(),
-            alertlog: AlertLog::new(config),
-            ackslog,
-            scheduler: Scheduler::with_capacity(max_connections),
+            ibufs: Slab::new(),
+            obufs: Slab::new(),
+            datalog,
+            alertlog: AlertLog::new(),
+            ackslog: Slab::new(),
+            scheduler: Scheduler::default(),
             notifications: VecDeque::with_capacity(1024),
             router_meters: router_metrics,
             cache: Some(VecDeque::with_capacity(MAX_CHANNEL_CAPACITY)),
             shared_subscriptions: HashMap::new(),
-            last_wills: HashMap::new(),
-        }
+            pending_wills: PendingWills::default(),
+        })
     }
 
     /// Run until the final sender held by a broker, listener or link is dropped.
     #[tracing::instrument(skip_all)]
-    pub fn spawn(mut self) -> Sender<(ConnectionId, Event)> {
+    pub fn spawn(self) -> Sender<(ConnectionId, Event)> {
+        self.try_spawn().expect("failed to spawn router thread").tx
+    }
+
+    pub(crate) fn try_spawn(mut self) -> std::io::Result<RouterHandle> {
         let (tx, rx) = bounded(1000);
+        // The only sender lives on the router thread. Its drop wakes the
+        // supervisor on normal exit and during panic unwinding.
+        let (running, stopped) = bounded(0);
         thread::Builder::new()
             .name(format!("router-{}", self.id))
-            .spawn(move || while self.run_inner(&rx).is_ok() {})
-            .expect("failed to spawn router thread");
-        tx
+            .spawn(move || {
+                let _running = running;
+                while self.run_inner(&rx).is_ok() {}
+            })?;
+        Ok(RouterHandle { tx, stopped })
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending_wills
+            .next_deadline()
+            .into_iter()
+            .chain(self.graveyard.next_deadline())
+            .min()
     }
 
     fn run_inner(&mut self, rx: &Receiver<(ConnectionId, Event)>) -> Result<(), RecvError> {
-        // Block on incoming events if there are no ready connections for consumption
+        // Check deadlines even under continuous traffic. When idle, wake
+        // for the earliest Will or session expiry.
+        if self.next_deadline().is_some() {
+            let now = Instant::now();
+            self.expire_sessions(now);
+            while let Some(will) = self.pending_wills.pop_due(now) {
+                self.publish_will(will);
+            }
+        }
         if self.consume().is_none() {
-            // trace!("{}:: {:20} {:20} {:?}", self.id, "", "done-await", self.readyqueue);
-            let (id, data) = rx.recv()?;
+            let (id, data) = match self.next_deadline() {
+                None => rx.recv()?,
+                Some(deadline) => match rx.recv_deadline(deadline) {
+                    Ok(event) => event,
+                    Err(flume::RecvTimeoutError::Timeout) => return Ok(()),
+                    Err(flume::RecvTimeoutError::Disconnected) => {
+                        return Err(RecvError::Disconnected);
+                    }
+                },
+            };
             self.events(id, data);
         }
 
@@ -191,7 +227,17 @@ impl Router {
             Event::NewMeter(tx) => self.handle_new_meter(tx),
             Event::NewAlert(tx) => self.handle_new_alert(tx),
             Event::DeviceData => self.handle_device_payload(id),
-            Event::Disconnect => self.handle_disconnection(id, None),
+            Event::Disconnect(owner) => {
+                // A clean DISCONNECT or a takeover may already have freed this
+                // slot. Only the original registration owns this buffer.
+                if self
+                    .obufs
+                    .get(id)
+                    .is_some_and(|out| Arc::ptr_eq(&owner, &out.data_buffer))
+                {
+                    self.handle_disconnection(id, None);
+                }
+            }
             Event::Ready => self.scheduler.reschedule(id, ScheduleReason::Ready),
             Event::Shadow(request) => {
                 retrieve_shadow(&mut self.datalog, &mut self.obufs[id], request)
@@ -203,11 +249,23 @@ impl Router {
                 self.send_meters();
             }
             Event::PrintStatus(metrics) => print_status(self, metrics),
-            Event::PublishWill((client_id, _tenant_id)) => self.handle_last_will(
-                client_id,
-                #[cfg(feature = "validate-tenant-prefix")]
-                _tenant_id,
-            ),
+        }
+    }
+
+    fn expire_sessions(&mut self, now: Instant) {
+        while let Some(expired) = self.graveyard.pop_expired(now) {
+            self.release_offline_memberships(&expired);
+        }
+    }
+
+    fn release_offline_memberships(&mut self, session: &SessionState) {
+        for request in &session.tracker.data_requests {
+            if let Some(group) = self.shared_subscriptions.get_mut(&request.filter) {
+                group.offline -= 1;
+                if group.is_empty() {
+                    self.shared_subscriptions.remove(&request.filter);
+                }
+            }
         }
     }
 
@@ -240,47 +298,45 @@ impl Router {
             }
         }
 
-        if self.connections.len() >= self.config.max_connections {
+        if self.connections.len() >= self.datalog.config.max_connections {
             error!("no space for new connection");
             // let ack = ConnectionAck::Failure("No space for new connection".to_owned());
             // let message = Notification::ConnectionAck(ack);
             return;
         }
 
-        // Retrieve previous connection state from graveyard
-        let saved = self.graveyard.retrieve(&client_id);
+        let now = Instant::now();
+        if let Some(will) = self
+            .pending_wills
+            .reconnect(&client_id, connection.clean, now)
+        {
+            self.publish_will(will);
+        }
+
         let clean_session = connection.clean;
-        let previous_session = saved.as_ref().is_some_and(|s| s.session_state.is_some());
-        // for qos2 pending pubrels
-        let mut pending_acks = VecDeque::new();
-
-        let tracker = if !clean_session {
-            // if there was some saved state, restore the metrics
-            // and get the session's state if present
-            let saved_state = saved.and_then(|saved| {
-                connection.events = saved.metrics;
+        // A deadline can pass while processing a batch of router events.
+        self.expire_sessions(now);
+        let session = self.graveyard.retrieve(&client_id).and_then(|saved| {
+            connection.events = saved.metrics;
+            if clean_session {
+                if let Some(session) = saved.session_state {
+                    self.release_offline_memberships(&session);
+                }
+                None
+            } else {
                 saved.session_state
-            });
-
-            // if session's state is present, restore that session
-            // otherwise, just start new one
-            saved_state.map_or_else(
-                || Tracker::new(client_id.clone()),
-                |session_state| {
-                    connection.subscriptions = session_state.subscriptions;
-                    // for using in acklog
-                    pending_acks.clone_from(&session_state.unacked_pubrels);
-                    outgoing.unacked_pubrels = session_state.unacked_pubrels;
-                    session_state.tracker
-                },
-            )
+            }
+        });
+        let previous_session = session.is_some();
+        let mut ackslog = AckLog::new();
+        let tracker = if let Some(session) = session {
+            connection.subscription_ids = session.subscription_ids;
+            outgoing.inflight = session.outbound;
+            ackslog.recorded = session.inbound;
+            session.tracker
         } else {
-            // Only retrieve metrics in clean session
-            connection.events = saved.map_or_else(ConnectionEvents::default, |s| s.metrics);
             Tracker::new(client_id.clone())
         };
-
-        let ackslog = AckLog::new();
 
         let time = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
             Ok(v) => v.as_millis().to_string(),
@@ -294,13 +350,6 @@ impl Router {
             connection.events.events.pop_front();
         }
 
-        if let Some(will) = connection.last_will.take() {
-            self.last_wills.insert(
-                client_id.clone(),
-                (will, connection.last_will_properties.take()),
-            );
-        }
-
         let connection_id = self.connections.insert(connection);
         assert_eq!(self.ibufs.insert(incoming), connection_id);
         assert_eq!(self.obufs.insert(outgoing), connection_id);
@@ -309,6 +358,14 @@ impl Router {
         info!(connection_id, "Client connection registered");
 
         assert_eq!(self.ackslog.insert(ackslog), connection_id);
+        // Rebuild live indexes with the new slot. Reusing the stored requests
+        // preserves cursors and avoids a second retained-message replay.
+        for request in &tracker.data_requests {
+            if let Some(group) = self.shared_subscriptions.get_mut(&request.filter) {
+                group.offline -= 1;
+            }
+            self.register_filter(connection_id, request);
+        }
         assert_eq!(self.scheduler.add(tracker), connection_id);
 
         // Check if there are multiple data requests on same filter.
@@ -319,7 +376,7 @@ impl Router {
         );
 
         let ack = ConnAck {
-            session_present: !clean_session && previous_session,
+            session_present: previous_session,
             code: ConnectReturnCode::Success,
         };
 
@@ -331,15 +388,12 @@ impl Router {
         let ackslog = self.ackslog.get_mut(connection_id).unwrap();
         ackslog.connack(connection_id, ack, Some(properties));
 
-        pending_acks.into_iter().for_each(|pkid| {
-            // NOTE: will it be better if we store the whole PubRel
-            // instead of pkid in pending acks
-            let pubrel = PubRel {
-                pkid,
-                reason: PubRelReason::Success,
-            };
-            ackslog.pubrel(pubrel)
-        });
+        if previous_session {
+            // The link consumes the first wakeup for CONNACK alone.
+            let outgoing = &mut self.obufs[connection_id];
+            ack_device_data(ackslog, outgoing);
+            outgoing.replay_pubrels();
+        }
 
         self.scheduler
             .reschedule(connection_id, ScheduleReason::Init);
@@ -348,7 +402,9 @@ impl Router {
     }
 
     fn handle_new_meter(&mut self, tx: Sender<Vec<Meter>>) {
-        let _meter_id = self.meters.insert(tx);
+        // A previous exporter may have been stopped before the next sample.
+        self.meters.retain(|_, link| !link.is_disconnected());
+        self.meters.insert(tx);
     }
 
     fn handle_new_alert(&mut self, tx: Sender<Vec<Alert>>) {
@@ -368,12 +424,6 @@ impl Router {
 
         let span = tracing::info_span!("incoming_disconnect", client_id);
         let _guard = span.enter();
-
-        // must handle last will before sending disconnect packet
-        // as the disconnecting client might have subscribed to will topic.
-        // if execute_last_will {
-        //     self.handle_last_will(id);
-        // }
 
         info!("Disconnecting connection");
 
@@ -400,33 +450,22 @@ impl Router {
 
         // Remove connection from router
         let mut connection = self.connections.remove(id);
+        let now = Instant::now();
+        let will = self.pending_wills.disconnect(&mut connection, now);
         let _incoming = self.ibufs.remove(id);
         let outgoing = self.obufs.remove(id);
         let mut tracker = self.scheduler.remove(id);
         self.connection_map.remove(&client_id);
-        self.ackslog.remove(id);
-
-        // Don't remove connection id from readyqueue with index. This will
-        // remove wrong connection from readyqueue. Instead just leave disconnected
-        // connection in readyqueue and allow 'consume()' method to deal with this
-        // self.readyqueue.remove(id);
-
-        let inflight_data_requests = self.datalog.clean(id);
-        let retransmissions = outgoing.retransmission_map();
-
-        // Remove connections from all groups and
-        // discard empty group ( group with no client )
-        // note: can we do this in better way?
-        self.shared_subscriptions.retain(|_, group| {
-            group.remove_client(&client_id);
-            !group.is_empty()
-        });
-
-        // Remove this connection from subscriptions
-        for filter in connection.subscriptions.iter() {
-            if let Some(connections) = self.subscription_map.get_mut(filter) {
-                connections.remove(&id);
+        let ackslog = self.ackslog.remove(id);
+        tracker.data_requests.extend(self.datalog.clean(id));
+        let expiry = connection.session_expiry_interval;
+        for request in &tracker.data_requests {
+            if expiry != 0
+                && let Some(group) = self.shared_subscriptions.get_mut(&request.filter)
+            {
+                group.offline += 1;
             }
+            self.unregister_filter(id, &request.filter);
         }
 
         // Add disconnection event to metrics
@@ -443,39 +482,28 @@ impl Router {
         }
 
         // Save state for persistent sessions
-        if !connection.clean {
-            // Add inflight data requests back to tracker
-            inflight_data_requests
-                .into_iter()
-                .for_each(|r| tracker.register_data_request(r));
-
-            for request in tracker.data_requests.iter_mut() {
-                if let Some(cursor) = retransmissions.get(&request.filter_idx) {
-                    request.cursor = *cursor;
-                    // reset the group cursor
-                    if let Some(group_name) = &request.group {
-                        // TODO: Test this more
-                        self.shared_subscriptions
-                            .get_mut(group_name)
-                            .expect("group must exists")
-                            .cursor = *cursor;
-                    }
-                }
-            }
-
+        let replaced = if expiry != 0 {
             self.graveyard.save_state(
-                tracker,
-                connection.subscriptions,
+                SessionState {
+                    tracker,
+                    subscription_ids: connection.subscription_ids,
+                    inbound: ackslog.recorded,
+                    outbound: outgoing.inflight,
+                    expires_at: (expiry != u32::MAX)
+                        .then(|| now + Duration::from_secs(expiry.into())),
+                },
                 connection.events,
-                outgoing.unacked_pubrels,
-            );
+            )
         } else {
-            tracker.pause(PauseReason::Busy);
-            let id = tracker.id.clone();
-            // Only save metrics in clean session
-            self.graveyard.save_metrics(id, connection.events);
+            self.graveyard.save_metrics(client_id, connection.events)
+        };
+        if let Some(session) = replaced {
+            self.release_offline_memberships(&session);
         }
         self.router_meters.total_connections -= 1;
+        if let Some(will) = will {
+            self.publish_will(will);
+        }
     }
 
     /// Handles new incoming data on a topic
@@ -505,26 +533,25 @@ impl Router {
 
         for packet in packets.drain(0..) {
             match packet {
-                Packet::Publish(publish, properties) => {
+                Packet::Publish(mut publish, mut properties) => {
                     let span = tracing::error_span!("publish", topic = ?publish.topic, pkid = publish.pkid);
                     let _guard = span.enter();
 
                     let qos = publish.qos;
                     let pkid = publish.pkid;
 
-                    // Prepare acks for the above publish
-                    // If any of the publish in the batch results in force flush,
-                    // set global force flush flag. Force flush is triggered when the
-                    // router is in instant ack more or connection data is from a replica
-                    //
-                    // TODO: handle multiple offsets
-                    //
-                    // The problem with multiple offsets is that when using replication with the current
-                    // architecture, a single publish might get appended to multiple commit logs, resulting in
-                    // multiple offsets (see `append_to_commitlog` function), meaning replicas will need to
-                    // coordinate using multiple offsets, and we don't have any idea how to do so right now.
-                    // Currently as we don't have replication, we just use a single offset, even when appending to
-                    // multiple commit logs.
+                    // Resolve aliases before storing QoS 2. Both the alias mapping
+                    // and the connection can be gone by the time PUBREL arrives.
+                    if let Err(error) =
+                        prepare_publish(&mut publish, &mut properties, &mut self.connections[id])
+                    {
+                        self.router_meters.failed_publishes += 1;
+                        disconnect = true;
+                        if let RouterError::Disconnect(reason) = error {
+                            disconnect_reason = Some(reason);
+                        }
+                        break;
+                    }
 
                     match qos {
                         QoS::AtLeastOnce => {
@@ -556,13 +583,12 @@ impl Router {
                     self.router_meters.total_publishes += 1;
 
                     // Try to append publish to commitlog
-                    match append_to_commitlog(
-                        id,
-                        publish.clone(),
-                        properties,
+                    match append_publish(
+                        (publish.clone(), properties).into(),
                         &mut self.datalog,
                         &mut self.notifications,
-                        &mut self.connections,
+                        #[cfg(feature = "validate-tenant-prefix")]
+                        self.connections[id].tenant_prefix.as_deref(),
                     ) {
                         Ok(_offset) => {
                             // Even if one of the data in the batch is appended to commitlog,
@@ -613,14 +639,7 @@ impl Router {
                             break;
                         }
 
-                        let mut filter = f.path.clone();
-                        let mut group = None;
-
-                        if let Some((grp, filter_path)) = extract_group(&f.path) {
-                            group = Some(grp);
-                            filter = filter_path;
-                        };
-
+                        let filter = topic_filter(&f.path);
                         let subscription_id = props.as_ref().and_then(|p| p.id);
 
                         if subscription_id == Some(0) {
@@ -630,13 +649,13 @@ impl Router {
                             break;
                         }
 
-                        let (idx, cursor) = self.datalog.next_native_offset(&filter);
+                        let (idx, cursor) = self.datalog.next_native_offset(filter);
 
                         // in case of shared sub original_filter will be $share/group/topic
                         // this is because we do want to treat is as diffrent subscription
                         // and create DataRequest, while using the same datalog of "topic"
                         // NOTE: topic & $share/group/topic will have same filteridx!
-                        self.prepare_filter(id, cursor, idx, f, group, subscription_id);
+                        self.prepare_filter(id, cursor, idx, f, subscription_id);
 
                         let code = match f.qos {
                             QoS::AtMostOnce => SubscribeReasonCode::QoS0,
@@ -656,57 +675,31 @@ impl Router {
                     force_ack = true;
                 }
                 Packet::Unsubscribe(unsubscribe, _) => {
-                    let connection = self.connections.get_mut(id).unwrap();
-                    let pkid = unsubscribe.pkid;
+                    let mut reasons = Vec::with_capacity(unsubscribe.filters.len());
                     for filter in &unsubscribe.filters {
-                        let span = tracing::info_span!("unsubscribe", topic = filter, pkid);
-                        let _guard = span.enter();
-
-                        debug!("Removing subscription on filter {}", filter);
-                        if let Some(connection_ids) = self.subscription_map.get_mut(filter) {
-                            let removed = connection_ids.remove(&id);
-                            if !removed {
-                                continue;
-                            }
-
-                            let meter = &mut self.ibufs.get_mut(id).unwrap().meter;
-                            meter.unregister_subscription(filter);
-
-                            if !connection.subscriptions.remove(filter) {
-                                warn!(
-                                    pkid = unsubscribe.pkid,
-                                    "Unsubscribe failed as filter was not subscribed previously"
-                                );
-                                continue;
-                            }
-
-                            // Remove connections from all groups
-                            // discard empty group ( group with no client )
-                            // note: can we do this in better way?
-                            self.shared_subscriptions.retain(|_, group| {
-                                group.remove_client(&client_id);
-                                !group.is_empty()
-                            });
-
-                            if let Some(broker_aliases) = connection.broker_topic_aliases.as_mut() {
-                                broker_aliases.remove_alias(filter);
-                            }
-
-                            // remove the subscription id
-                            connection.subscription_ids.remove(filter);
-
-                            let unsuback = UnsubAck {
-                                pkid,
-                                // reasons are used in MQTTv5
-                                reasons: vec![UnsubAckReason::Success],
-                            };
-                            let ackslog = self.ackslog.get_mut(id).unwrap();
-                            ackslog.unsuback(unsuback);
-                            self.scheduler.untrack(id, filter);
-                            self.datalog.remove_waiters_for_id(id, filter);
-                            force_ack = true;
+                        let connection = &mut self.connections[id];
+                        if !connection.subscriptions.remove(filter) {
+                            reasons.push(UnsubAckReason::NoSubscriptionExisted);
+                            continue;
                         }
+                        connection.subscription_ids.remove(filter);
+                        if let Some(aliases) = &mut connection.broker_topic_aliases {
+                            aliases.remove_alias(filter);
+                        }
+                        self.unregister_filter(id, filter);
+                        self.ibufs[id].meter.unregister_subscription(filter);
+                        self.scheduler.untrack(id, filter);
+                        self.datalog.remove_waiter(id, topic_filter(filter), filter);
+                        // A PUBLISH earlier in this batch may already have woken it.
+                        self.notifications
+                            .retain(|(owner, request)| *owner != id || &request.filter != filter);
+                        reasons.push(UnsubAckReason::Success);
                     }
+                    self.ackslog[id].unsuback(UnsubAck {
+                        pkid: unsubscribe.pkid,
+                        reasons,
+                    });
+                    force_ack = true;
                 }
                 Packet::PubAck(puback, _) => {
                     let span = tracing::info_span!("puback", pkid = puback.pkid);
@@ -714,8 +707,8 @@ impl Router {
 
                     let outgoing = self.obufs.get_mut(id).unwrap();
                     let pkid = puback.pkid;
-                    if outgoing.register_ack(pkid).is_none() {
-                        error!(pkid, "Unsolicited/ooo ack received for pkid {}", pkid);
+                    if outgoing.register_puback(pkid).is_none() {
+                        error!(pkid, "Unexpected acknowledgement for pkid {}", pkid);
                         disconnect = true;
                         break;
                     }
@@ -728,52 +721,41 @@ impl Router {
 
                     let outgoing = self.obufs.get_mut(id).unwrap();
                     let pkid = pubrec.pkid;
-                    if outgoing.register_ack(pkid).is_none() {
-                        error!(pkid, "Unsolicited/ooo ack received for pkid {}", pkid);
+                    let accepted = matches!(
+                        pubrec.reason,
+                        PubRecReason::Success | PubRecReason::NoMatchingSubscribers
+                    );
+                    if outgoing.register_pubrec(pkid, accepted).is_none() {
+                        error!(pkid, "Unexpected PUBREC");
                         disconnect = true;
                         break;
                     }
-
+                    self.scheduler.reschedule(id, ScheduleReason::IncomingAck);
+                    if !accepted {
+                        continue;
+                    }
                     let ackslog = self.ackslog.get_mut(id).unwrap();
                     let pubrel = PubRel {
                         pkid: pubrec.pkid,
                         reason: PubRelReason::Success,
                     };
 
-                    outgoing.register_pubrec(pubrel.pkid);
                     ackslog.pubrel(pubrel);
-                    self.scheduler.reschedule(id, ScheduleReason::IncomingAck);
                 }
-                Packet::PubRel(pubrel, None) => {
-                    let span = tracing::info_span!("pubrel", pkid = pubrel.pkid);
-                    let _guard = span.enter();
-
-                    let ackslog = self.ackslog.get_mut(id).unwrap();
-                    let pubcomp = PubComp {
-                        pkid: pubrel.pkid,
-                        reason: PubCompReason::Success,
-                    };
-
-                    // NOTE: client can try to resend previously unacked pubrels
-                    // on reconnection ( with clean session false )
-                    // we try to retrive publish assuming broker saved the previous state
-                    // successfully in graveyard.
-                    let (publish, props) = match ackslog.pubcomp(pubcomp) {
-                        Some(v) => v,
-                        None => {
-                            disconnect = true;
-                            break;
-                        }
+                Packet::PubRel(pubrel, _) => {
+                    self.scheduler.reschedule(id, ScheduleReason::IncomingAck);
+                    let Some(publication) = self.ackslog[id].pubcomp(pubrel.pkid) else {
+                        // A duplicate PUBREL still gets PUBCOMP without a second delivery.
+                        continue;
                     };
 
                     // Try to append publish to commitlog
-                    match append_to_commitlog(
-                        id,
-                        publish,
-                        props,
+                    match append_publish(
+                        publication,
                         &mut self.datalog,
                         &mut self.notifications,
-                        &mut self.connections,
+                        #[cfg(feature = "validate-tenant-prefix")]
+                        self.connections[id].tenant_prefix.as_deref(),
                     ) {
                         Ok(_offset) => {
                             // Even if one of the data in the batch is appended to commitlog,
@@ -791,7 +773,6 @@ impl Router {
                             break;
                         }
                     };
-                    self.scheduler.reschedule(id, ScheduleReason::IncomingAck);
                 }
                 Packet::PubComp(pubcomp, _) => {
                     let span = tracing::info_span!("pubcomp", pkid = pubcomp.pkid);
@@ -807,6 +788,7 @@ impl Router {
                         disconnect = true;
                         break;
                     }
+                    self.scheduler.reschedule(id, ScheduleReason::IncomingAck);
                 }
                 Packet::PingReq(_) => {
                     let ackslog = self.ackslog.get_mut(id).unwrap();
@@ -814,12 +796,21 @@ impl Router {
 
                     force_ack = true;
                 }
-                Packet::Disconnect(_, _) => {
-                    let span = tracing::info_span!("disconnect");
-                    let _guard = span.enter();
+                Packet::Disconnect(packet, properties) => {
                     disconnect = true;
-                    // delete the last will message
-                    self.last_wills.remove(&client_id);
+                    let connection = &mut self.connections[id];
+                    if let Some(expiry) = properties.and_then(|p| p.session_expiry_interval) {
+                        // MQTT 5 §3.14.2.2.2 forbids making a zero interval
+                        // persistent. An invalid DISCONNECT does not clear the Will.
+                        if connection.session_expiry_interval == 0 && expiry != 0 {
+                            disconnect_reason = Some(DisconnectReasonCode::ProtocolError);
+                            break;
+                        }
+                        connection.session_expiry_interval = expiry;
+                    }
+                    if packet.reason_code != DisconnectReasonCode::DisconnectWithWillMessage {
+                        connection.last_will = None;
+                    }
                     break;
                 }
                 incoming => {
@@ -830,10 +821,9 @@ impl Router {
 
         self.cache = Some(packets);
 
-        // Prepare AcksRequest in tracker if router is operating in a
-        // single node mode or force ack request for subscriptions
         if force_ack {
-            self.scheduler.reschedule(id, ScheduleReason::FreshData);
+            self.scheduler
+                .reschedule(id, ScheduleReason::ControlResponse);
         }
 
         // Notify waiting consumers only if there is publish data. During
@@ -855,87 +845,80 @@ impl Router {
         }
     }
 
-    /// Apply filter and prepare this connection to receive subscription data
-    /// Handle retained messages as per subscription options!
+    fn register_filter(&mut self, id: ConnectionId, request: &DataRequest) {
+        let filter = &request.filter;
+        let connection = &mut self.connections[id];
+        connection.subscriptions.insert(filter.clone());
+        self.ibufs[id].meter.register_subscription(filter.clone());
+        self.subscription_map
+            .entry(filter.clone())
+            .or_default()
+            .insert(id);
+        if shared_filter(filter).is_some() {
+            self.shared_subscriptions
+                .entry(filter.clone())
+                .or_insert_with(|| {
+                    SharedGroup::new(
+                        request.cursor,
+                        self.datalog.config.shared_subscriptions_strategy.clone(),
+                    )
+                })
+                .add_client(id);
+        }
+    }
+
+    fn unregister_filter(&mut self, id: ConnectionId, filter: &str) {
+        if let Some(members) = self.subscription_map.get_mut(filter) {
+            members.remove(&id);
+            if members.is_empty() {
+                self.subscription_map.remove(filter);
+            }
+        }
+        if let Some(group) = self.shared_subscriptions.get_mut(filter) {
+            group.remove_client(id);
+            if group.is_empty() {
+                self.shared_subscriptions.remove(filter);
+            }
+        }
+    }
+
     fn prepare_filter(
         &mut self,
         id: ConnectionId,
         cursor: Offset,
         filter_idx: FilterIdx,
         filter: &protocol::Filter,
-        group: Option<String>,
         subscription_id: Option<usize>,
     ) {
-        let filter_path = &filter.path;
-
-        // Add connection id to subscription list
-        match self.subscription_map.get_mut(filter_path) {
-            Some(connections) => {
-                connections.insert(id);
-            }
-            None => {
-                let mut connections = HashSet::new();
-                connections.insert(id);
-                self.subscription_map
-                    .insert(filter_path.clone(), connections);
-            }
-        }
-
-        // Prepare consumer to pull data in case of subscription
-        let connection = self.connections.get_mut(id).unwrap();
-
-        // Add/Create shared group
-        if let Some(group_name) = &group {
-            let client_id = connection.client_id.clone();
-
-            let shared_group = self
-                .shared_subscriptions
-                .entry(group_name.to_string())
-                .or_insert(SharedGroup::new(
-                    cursor,
-                    self.config.shared_subscriptions_strategy.clone(),
-                ));
-
-            shared_group.add_client(client_id);
-        };
-
-        if let Some(subscription_id) = subscription_id {
+        let connection = &mut self.connections[id];
+        if let Some(identifier) = subscription_id {
             connection
                 .subscription_ids
-                .insert(filter_path.clone(), subscription_id);
+                .insert(filter.path.clone(), identifier);
+        } else {
+            connection.subscription_ids.remove(&filter.path);
         }
-
-        // check is group is None because retained messages aren't sent
-        // for shared subscriptions
-        // TODO: use retain forward rules
-        let forward_retained = group.is_none();
-
-        // call to `insert(_)` returns `true` if it didn't contain the filter_path already
-        // i.e. its a new subscription
-        if connection.subscriptions.insert(filter_path.clone()) {
-            let request = DataRequest {
-                filter: filter_path.clone(),
-                filter_idx,
-                qos: filter.qos as u8,
-                cursor,
-                read_count: 0,
-                max_count: 100,
-                // set true for new subscriptions
-                forward_retained,
-                group,
-            };
-
-            self.scheduler.track(id, request);
-            self.scheduler.reschedule(id, ScheduleReason::NewFilter);
-            debug_assert!(self.scheduler.check_tracker_duplicates(id).is_none())
+        if connection.subscriptions.contains(&filter.path) {
+            return;
         }
-
-        // TODO: figure out how we can update existing DataRequest
-        // helpful in re-subscriptions and forwarding retained messages on
-        // every subscribe
-
-        let meter = &mut self.ibufs.get_mut(id).unwrap().meter;
-        meter.register_subscription(filter_path.clone());
+        let request = DataRequest {
+            filter: filter.path.clone(),
+            filter_idx,
+            qos: filter.qos as u8,
+            cursor,
+            read_count: 0,
+            max_count: 100,
+            retained: if shared_filter(&filter.path).is_none() {
+                self.datalog
+                    .read_retained_messages(&filter.path, Instant::now())
+            } else {
+                Vec::new()
+            },
+        };
+        self.register_filter(id, &request);
+        self.scheduler.track(id, request);
+        self.scheduler.reschedule(id, ScheduleReason::NewFilter);
+        debug_assert!(self.scheduler.check_tracker_duplicates(id).is_none());
     }
 
     /// When a connection is ready, it should sweep native data from 'datalog',
@@ -964,6 +947,7 @@ impl Router {
 
         // We always try to ack when ever a connection is scheduled
         ack_device_data(ackslog, outgoing);
+        outgoing.replay_publishes();
 
         let connection = &mut self.connections[id];
 
@@ -993,12 +977,10 @@ impl Router {
                 }
             };
 
-            let shared_group = request
-                .group
-                .as_ref()
-                .and_then(|name| self.shared_subscriptions.get_mut(name));
+            let shared_group = self.shared_subscriptions.get_mut(&request.filter);
 
             match forward_device_data(
+                id,
                 &mut request,
                 datalog,
                 outgoing,
@@ -1040,18 +1022,8 @@ impl Router {
         Some(())
     }
 
-    pub fn handle_last_will(
-        &mut self,
-        client_id: String,
-        #[cfg(feature = "validate-tenant-prefix")] tenant_id: Option<String>,
-    ) {
-        #[cfg(feature = "validate-tenant-prefix")]
-        let tenant_prefix = tenant_id.map(|id| format!("/tenants/{id}/"));
-
-        let Some((will, will_props)) = self.last_wills.remove(&client_id) else {
-            return;
-        };
-
+    fn publish_will(&mut self, pending: Will) {
+        let will = pending.message;
         let publish = Publish {
             dup: false,
             qos: will.qos,
@@ -1061,7 +1033,7 @@ impl Router {
             payload: will.message,
         };
 
-        let properties = will_props.map(|props| PublishProperties {
+        let properties = pending.properties.map(|props| PublishProperties {
             payload_format_indicator: props.payload_format_indicator,
             message_expiry_interval: props.message_expiry_interval,
             response_topic: props.response_topic,
@@ -1071,13 +1043,12 @@ impl Router {
             ..Default::default()
         });
 
-        match append_will_message(
-            publish,
-            properties,
+        match append_publish(
+            (publish, properties).into(),
             &mut self.datalog,
             &mut self.notifications,
             #[cfg(feature = "validate-tenant-prefix")]
-            tenant_prefix,
+            pending.tenant_prefix.as_deref(),
         ) {
             Ok(_offset) => {
                 // Prepare all the consumers which are waiting for new data
@@ -1110,11 +1081,15 @@ impl Router {
         }
 
         if !meters.is_empty() {
-            for (meter_id, link) in self.meters.iter() {
-                if let Err(e) = link.try_send(meters.clone()) {
-                    error!(meter_id, "Failed to send meter. Error = {:?}", e);
-                }
-            }
+            self.meters
+                .retain(|meter_id, link| match link.try_send(meters.clone()) {
+                    Ok(()) => true,
+                    Err(flume::TrySendError::Disconnected(_)) => false,
+                    Err(flume::TrySendError::Full(_)) => {
+                        warn!(meter_id, "Meter queue full, dropping sample");
+                        true
+                    }
+                });
         }
     }
 
@@ -1132,22 +1107,16 @@ impl Router {
     }
 }
 
-fn append_to_commitlog(
-    id: ConnectionId,
-    mut publish: Publish,
-    mut properties: Option<PublishProperties>,
-    datalog: &mut DataLog,
-    notifications: &mut VecDeque<(ConnectionId, DataRequest)>,
-    connections: &mut Slab<Connection>,
-) -> Result<Offset, RouterError> {
-    let connection = connections.get_mut(id).unwrap();
-
+fn prepare_publish(
+    publish: &mut Publish,
+    properties: &mut Option<PublishProperties>,
+    connection: &mut Connection,
+) -> Result<(), RouterError> {
     let topic_alias = properties.as_mut().and_then(|p| {
         // clear the received value as it is irrelevant while forwarding publishes
         p.topic_alias.take()
     });
 
-    // TODO: broker should properly send the disconnect packet!
     if properties
         .as_ref()
         .is_some_and(|p| !p.subscription_identifiers.is_empty())
@@ -1161,127 +1130,27 @@ fn append_to_commitlog(
     }
 
     if let Some(alias) = topic_alias {
-        validate_and_set_topic_alias(&mut publish, connection, alias)?;
-    };
-
-    let topic = std::str::from_utf8(&publish.topic)?;
-
-    // Ensure that only clients associated with a tenant can publish to tenant's topic
-    #[cfg(feature = "validate-tenant-prefix")]
-    if let Some(tenant_prefix) = &connection.tenant_prefix
-        && !topic.starts_with(tenant_prefix)
-    {
-        return Err(RouterError::BadTenant(
-            tenant_prefix.to_owned(),
-            topic.to_owned(),
-        ));
+        validate_and_set_topic_alias(publish, connection, alias)?;
     }
-
-    if publish.payload.is_empty() {
-        datalog.remove_from_retained_publishes(topic.to_owned());
-    } else if publish.retain {
-        datalog.insert_to_retained_publishes(publish.clone(), properties.clone(), topic.to_owned());
-    }
-
-    // after recording retained message, we also send that message to existing subscribers
-    // as normal publish message. Therefore we are setting retain to false
-    publish.retain = false;
-    let pkid = publish.pkid;
-
-    let filter_idxs = datalog.matches(topic);
-
-    // Create a dynamic filter if dynamic_filters are enabled for this connection
-    let filter_idxs = match filter_idxs {
-        Some(v) => v,
-        None if connection.dynamic_filters => {
-            let (idx, _cursor) = datalog.next_native_offset(topic);
-            vec![idx]
-        }
-        None => return Err(RouterError::NoMatchingFilters(topic.to_owned())),
-    };
-
-    let mut o = (0, 0);
-    for filter_idx in filter_idxs {
-        let datalog = datalog.native.get_mut(filter_idx).unwrap();
-        let publish_data = (publish.clone(), properties.clone());
-        let (offset, filter) = datalog.append(publish_data.into(), notifications);
-        debug!(
-            pkid,
-            "Appended to commitlog: {}[{}, {})", filter, offset.0, offset.1,
-        );
-
-        o = offset;
-    }
-
-    // error!("{:15.15}[E] {:20} topic = {}", connections[id].client_id, "no-filter", topic);
-    Ok(o)
+    Ok(())
 }
 
-fn append_will_message(
-    mut publish: Publish,
-    properties: Option<PublishProperties>,
+fn append_publish(
+    data: PublishData,
     datalog: &mut DataLog,
     notifications: &mut VecDeque<(ConnectionId, DataRequest)>,
-    #[cfg(feature = "validate-tenant-prefix")] tenant_prefix: Option<String>,
+    #[cfg(feature = "validate-tenant-prefix")] tenant_prefix: Option<&str>,
 ) -> Result<Offset, RouterError> {
-    // TODO: broker should properly send the disconnect packet!
-    if properties
-        .as_ref()
-        .is_some_and(|p| !p.subscription_identifiers.is_empty())
-    {
-        error!(
-            "A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier"
-        );
-        return Err(RouterError::Disconnect(
-            DisconnectReasonCode::MalformedPacket,
-        ));
-    }
-
-    let topic = std::str::from_utf8(&publish.topic)?;
-
-    // Ensure that only clients associated with a tenant can publish to tenant's topic
     #[cfg(feature = "validate-tenant-prefix")]
-    if let Some(tenant_prefix) = tenant_prefix
-        && !topic.starts_with(&tenant_prefix)
+    if let Some(prefix) = tenant_prefix
+        && !data.publish.topic.starts_with(prefix.as_bytes())
     {
         return Err(RouterError::BadTenant(
-            tenant_prefix.to_owned(),
-            topic.to_owned(),
+            prefix.to_owned(),
+            std::str::from_utf8(&data.publish.topic)?.to_owned(),
         ));
     }
-
-    if publish.payload.is_empty() {
-        datalog.remove_from_retained_publishes(topic.to_owned());
-    } else if publish.retain {
-        datalog.insert_to_retained_publishes(publish.clone(), properties.clone(), topic.to_owned());
-    }
-
-    // after recording retained message, we also send that message to existing subscribers
-    // as normal publish message. Therefore we are setting retain to false
-    publish.retain = false;
-    let pkid = publish.pkid;
-
-    let filter_idxs = datalog.matches(topic);
-
-    let filter_idxs = match filter_idxs {
-        Some(v) => v,
-        None => return Err(RouterError::NoMatchingFilters(topic.to_owned())),
-    };
-
-    let mut o = (0, 0);
-    for filter_idx in filter_idxs {
-        let datalog = datalog.native.get_mut(filter_idx).unwrap();
-        let publish_data = (publish.clone(), properties.clone());
-        let (offset, filter) = datalog.append(publish_data.into(), notifications);
-        debug!(
-            pkid,
-            "Appended to commitlog: {}[{}, {})", filter, offset.0, offset.1,
-        );
-
-        o = offset;
-    }
-
-    Ok(o)
+    Ok(datalog.append_publication(data, notifications)?)
 }
 
 fn validate_and_set_topic_alias(
@@ -1367,6 +1236,7 @@ enum ConsumeStatus {
 /// 2. `done`: whether the connection was busy or not.
 /// 3. `inflight_full`: whether the inflight requests were completely filled
 fn forward_device_data(
+    id: ConnectionId,
     request: &mut DataRequest,
     datalog: &mut DataLog,
     outgoing: &mut Outgoing,
@@ -1411,42 +1281,45 @@ fn forward_device_data(
 
     let mut publishes = Vec::new();
 
-    if request.forward_retained {
-        // NOTE: ideally we want to limit the number of read messages
-        // and skip the messages previously read while reading next time.
-        // but for now, we just try to read all messages and drop the excess ones
-        let mut retained_publishes = datalog.read_retained_messages(&request.filter);
-        retained_publishes.truncate(inflight_slots as usize);
-
-        publishes.extend(retained_publishes.into_iter().map(|p| (p, None)));
-        inflight_slots -= publishes.len() as u64;
-
-        // we only want to forward retained messages once
-        request.forward_retained = false;
+    // Use a single instant to filter the batch and encode its remaining lifetime.
+    let now = Instant::now();
+    if !request.retained.is_empty() {
+        while inflight_slots > 0 {
+            let Some(data) = request.retained.pop() else {
+                break;
+            };
+            if !data.expiry.expired(now) {
+                publishes.push((std::sync::Arc::unwrap_or_clone(data), None));
+                inflight_slots -= 1;
+            }
+        }
+        if request.retained.is_empty() {
+            // Parked requests can outlive a large retained snapshot.
+            request.retained = Vec::new();
+        }
     }
 
-    let (next, publishes_from_datalog) =
-        match datalog.native_readv(request.filter_idx, request.cursor, inflight_slots) {
-            Ok(v) => v,
-            Err(e) => {
-                error!(error = ?e, "Failed to read from commitlog {}", e);
-                return ConsumeStatus::FilterCaughtup;
-            }
-        };
-
-    publishes.extend(
-        publishes_from_datalog
-            .into_iter()
-            .map(|(p, offset)| (p, Some(offset))),
-    );
-
-    let (start, next, caughtup) = match next {
-        Position::Next { start, end } => (start, end, false),
-        Position::Done { start, end } => (start, end, true),
+    let (start, next, caughtup) = if inflight_slots == 0 {
+        // Revisit the log after the retained batch has drained.
+        (request.cursor, request.cursor, false)
+    } else {
+        let (position, records) =
+            match datalog.native_readv(request.filter_idx, request.cursor, inflight_slots, now) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!(error = ?e, "Failed to read from commitlog {}", e);
+                    return ConsumeStatus::FilterCaughtup;
+                }
+            };
+        publishes.extend(records.into_iter().map(|(p, offset)| (p, Some(offset))));
+        match position {
+            Position::Next { start, end } => (start, end, false),
+            Position::Done { start, end } => (start, end, true),
+        }
     };
 
     if let Some(ref shared_group) = shared_group {
-        let skip_current_client = Some(&outgoing.client_id) != shared_group.current_client();
+        let skip_current_client = Some(id) != shared_group.current_client();
 
         if skip_current_client {
             return if caughtup {
@@ -1482,13 +1355,22 @@ fn forward_device_data(
     );
 
     let qos = request.qos;
-    let filter_idx = request.filter_idx;
     request.read_count += publishes.len();
     request.cursor = next;
-    // println!("{:?} {:?} {}", start, next, request.read_count);
-
+    let status = if caughtup {
+        ConsumeStatus::FilterCaughtup
+    } else {
+        ConsumeStatus::PartialRead
+    };
+    if let Some(group) = shared_group {
+        group.cursor = next;
+        // Expired messages consume log positions, not a subscriber's turn.
+        if !publishes.is_empty() {
+            group.update_next_client();
+        }
+    }
     if publishes.is_empty() {
-        return ConsumeStatus::FilterCaughtup;
+        return status;
     }
 
     let broker_topic_aliases = &mut connection.broker_topic_aliases;
@@ -1508,39 +1390,36 @@ fn forward_device_data(
     let subscription_id = connection.subscription_ids.get(&request.filter);
 
     // Fill and notify device data
-    let forwards = publishes
-        .into_iter()
-        .map(|((mut publish, mut properties), offset)| {
-            publish.qos = protocol::qos(qos).unwrap();
+    let forwards = publishes.into_iter().map(|(data, offset)| {
+        let PublishData {
+            mut publish,
+            mut properties,
+            expiry,
+        } = data;
+        expiry.apply(&mut properties, now);
+        publish.qos = protocol::qos(qos).unwrap();
 
-            // if there is some topic alias to use, set it in publish properties
-            if topic_alias.is_some() {
-                let mut props = properties.unwrap_or_default();
-                props.topic_alias = topic_alias;
-                properties = Some(props);
-            }
+        // DUP describes delivery on this connection only.
+        publish.dup = false;
+        if let Some(&subscription_id) = subscription_id {
+            // create new props if not already exists
+            let mut props = properties.unwrap_or_default();
+            props.subscription_identifiers.push(subscription_id);
+            properties = Some(props);
+        }
 
-            // We want to clear topic if we are using an existing alias
-            if topic_alias_already_exists {
-                publish.topic.clear()
-            }
-
-            if let Some(&subscription_id) = subscription_id {
-                // create new props if not already exists
-                let mut props = properties.unwrap_or_default();
-                props.subscription_identifiers.push(subscription_id);
-                properties = Some(props);
-            }
-
+        (
             Forward {
                 cursor: offset,
                 size: 0,
                 publish,
                 properties,
-            }
-        });
+            },
+            expiry,
+        )
+    });
 
-    let (len, inflight) = outgoing.push_forwards(forwards, qos, filter_idx);
+    let (len, inflight) = outgoing.push_forwards(forwards, topic_alias, topic_alias_already_exists);
 
     debug!(
         inflight_count = inflight,
@@ -1561,18 +1440,7 @@ fn forward_device_data(
 
     outgoing.handle.try_send(()).ok();
 
-    // update the state of shared subscription
-    if let Some(share) = shared_group {
-        share.update_next_client();
-        // update the shared cursor
-        share.cursor = request.cursor;
-    }
-
-    if caughtup {
-        ConsumeStatus::FilterCaughtup
-    } else {
-        ConsumeStatus::PartialRead
-    }
+    status
 }
 
 fn retrieve_shadow(datalog: &mut DataLog, outgoing: &mut Outgoing, shadow: ShadowRequest) {
@@ -1596,7 +1464,7 @@ fn retrieve_shadow(datalog: &mut DataLog, outgoing: &mut Outgoing, shadow: Shado
 fn print_status(router: &mut Router, metrics: Print) {
     match metrics {
         Print::Config => {
-            let config = router.config.clone();
+            let config = &router.datalog.config;
             println!("{config:#?}");
         }
         Print::Router => {
@@ -1616,12 +1484,13 @@ fn print_status(router: &mut Router, metrics: Print) {
 
             let metrics = match metrics {
                 Some(v) => Some(v),
-                None => router.graveyard.retrieve(&id).map(|v| {
+                None => router.graveyard.get(&id).map(|v| {
                     (
-                        v.metrics,
+                        v.metrics.clone(),
                         v.session_state
-                            .map(|s| s.tracker)
-                            .unwrap_or(Tracker::new(id)),
+                            .as_ref()
+                            .map(|s| s.tracker.clone())
+                            .unwrap_or_else(|| Tracker::new(id)),
                     )
                 }),
             };
@@ -1699,12 +1568,17 @@ fn validate_clientid(client_id: &str) -> Result<(), RouterError> {
     Ok(())
 }
 
-fn extract_group(filter: &str) -> Option<(String, String)> {
-    filter.strip_prefix("$share/").and_then(|s| {
-        s.split_once('/')
-            .map(|(group, path)| (group.to_string(), path.to_string()))
-    })
+fn shared_filter(filter: &str) -> Option<&str> {
+    filter
+        .strip_prefix("$share/")?
+        .split_once('/')
+        .map(|(_, topic)| topic)
 }
+
+fn topic_filter(filter: &str) -> &str {
+    shared_filter(filter).unwrap_or(filter)
+}
+
 // #[cfg(test)]
 // #[allow(non_snake_case)]
 // mod test {

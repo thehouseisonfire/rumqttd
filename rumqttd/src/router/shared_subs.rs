@@ -1,9 +1,13 @@
+use crate::ConnectionId;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 pub struct SharedGroup {
-    // using Vec over HashSet for maintaining order of iter
-    clients: Vec<String>,
+    // Keep active connection slots in subscription order.
+    clients: Vec<ConnectionId>,
+    /// Keep the cursor while a persistent member is offline, but only
+    /// connected members participate in delivery selection.
+    pub offline: usize,
     // Index into clients, allows us to skip doing iter everytime
     current_client_index: usize,
     pub cursor: (u64, u64),
@@ -14,6 +18,7 @@ impl SharedGroup {
     pub fn new(cursor: (u64, u64), strategy: Strategy) -> Self {
         SharedGroup {
             clients: vec![],
+            offline: 0,
             current_client_index: 0,
             cursor,
             strategy,
@@ -21,25 +26,26 @@ impl SharedGroup {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clients.is_empty()
+        self.clients.is_empty() && self.offline == 0
     }
 
-    pub fn current_client(&self) -> Option<&String> {
-        self.clients.get(self.current_client_index)
+    pub fn current_client(&self) -> Option<ConnectionId> {
+        self.clients.get(self.current_client_index).copied()
     }
 
-    pub fn add_client(&mut self, client: String) {
-        self.clients.push(client)
+    pub fn add_client(&mut self, id: ConnectionId) {
+        self.clients.push(id);
     }
 
-    pub fn remove_client(&mut self, client: &String) {
-        // remove client from vec
-        self.clients.retain(|c| c != client);
-
-        // if there are no clients left, we have to avoid % by 0
-        if !self.clients.is_empty() {
-            // Make sure that we are within bounds and that next client is the correct client.
-            self.current_client_index %= self.clients.len();
+    pub fn remove_client(&mut self, id: ConnectionId) {
+        let Some(index) = self.clients.iter().position(|&member| member == id) else {
+            return;
+        };
+        self.clients.remove(index);
+        if index < self.current_client_index {
+            self.current_client_index -= 1;
+        } else if self.current_client_index == self.clients.len() {
+            self.current_client_index = 0;
         }
     }
 
@@ -74,7 +80,8 @@ mod tests {
     #[test]
     fn performs_round_robin() {
         let mut group = SharedGroup {
-            clients: vec!["A".into(), "B".into(), "C".into()],
+            clients: vec![0, 1, 2],
+            offline: 0,
             current_client_index: 0,
             cursor: (0, 0),
             strategy: Strategy::RoundRobin,
@@ -85,7 +92,7 @@ mod tests {
         assert_eq!(group.current_client_index, 2);
         group.update_next_client();
         assert_eq!(group.current_client_index, 0);
-        group.add_client("D".into());
+        group.add_client(3);
         assert_eq!(group.current_client_index, 0);
     }
 
@@ -95,12 +102,13 @@ mod tests {
         // we remove A
         // [ B, C ] => Should be the next client (B)
         let mut group = SharedGroup {
-            clients: vec!["A".into(), "B".into(), "C".into()],
+            clients: vec![0, 1, 2],
+            offline: 0,
             current_client_index: 0,
             cursor: (0, 0),
             strategy: Strategy::RoundRobin,
         };
-        group.remove_client(&"A".into());
+        group.remove_client(0);
         assert_eq!(group.current_client_index, 0);
         group.update_next_client();
         assert_eq!(group.current_client_index, 1);
@@ -114,7 +122,8 @@ mod tests {
         // we remove C
         // [ A, B ] => Should be the next client (A)
         let mut group = SharedGroup {
-            clients: vec!["A".into(), "B".into(), "C".into()],
+            clients: vec![0, 1, 2],
+            offline: 0,
             current_client_index: 0,
             cursor: (0, 0),
             strategy: Strategy::RoundRobin,
@@ -123,7 +132,7 @@ mod tests {
         assert_eq!(group.current_client_index, 1);
         group.update_next_client();
         assert_eq!(group.current_client_index, 2);
-        group.remove_client(&"C".into());
+        group.remove_client(2);
         assert_eq!(group.current_client_index, 0);
     }
 }

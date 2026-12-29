@@ -1,4 +1,3 @@
-use crate::RouterConfig;
 use std::collections::VecDeque;
 
 pub mod alert {
@@ -71,14 +70,12 @@ pub mod alert {
 pub use alert::*;
 
 pub struct AlertLog {
-    pub _config: RouterConfig,
     pub alerts: VecDeque<Alert>,
 }
 
 impl AlertLog {
-    pub fn new(_config: RouterConfig) -> AlertLog {
+    pub fn new() -> AlertLog {
         AlertLog {
-            _config,
             alerts: VecDeque::with_capacity(100),
         }
     }

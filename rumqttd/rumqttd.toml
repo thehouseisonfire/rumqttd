@@ -56,6 +56,7 @@ next_connection_delay_ms = 1
 # next_connection_delay_ms = 10
 #     # tls config for rustls
 #     [v4.2.tls]
+#     # Enable verify-client-cert for mutual TLS. Omit capath for server-only TLS.
 #     capath = "/etc/tls/ca.cert.pem"
 #     certpath = "/etc/tls/server.cert.pem"
 #     keypath = "/etc/tls/server.key.pem"
@@ -97,6 +98,7 @@ next_connection_delay_ms = 1
 # listen = "0.0.0.0:8081"
 # next_connection_delay_ms = 1
 #     [ws.2.tls]
+#     # Enable verify-client-cert for mutual TLS. Omit capath for server-only TLS.
 #     capath = "/etc/tls/ca.cert.pem"
 #     certpath = "/etc/tls/server.cert.pem"
 #     keypath = "/etc/tls/server.key.pem"

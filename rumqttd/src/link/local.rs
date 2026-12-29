@@ -43,6 +43,8 @@ pub struct LinkBuilder<'a> {
     router_tx: Sender<(ConnectionId, Event)>,
     // true by default
     clean_session: bool,
+    session_expiry_interval: Option<u32>,
+    receive_maximum: u16,
     last_will: Option<LastWill>,
     last_will_properties: Option<LastWillProperties>,
     // false by default
@@ -58,6 +60,8 @@ impl<'a> LinkBuilder<'a> {
             router_tx,
             tenant_id: None,
             clean_session: true,
+            session_expiry_interval: None,
+            receive_maximum: u16::MAX,
             last_will: None,
             last_will_properties: None,
             dynamic_filters: false,
@@ -93,9 +97,27 @@ impl<'a> LinkBuilder<'a> {
         self
     }
 
+    pub(super) fn session_expiry_interval(mut self, interval: u32) -> Self {
+        self.session_expiry_interval = Some(interval);
+        self
+    }
+
+    pub(super) fn receive_maximum(mut self, maximum: u16) -> Self {
+        self.receive_maximum = maximum;
+        self
+    }
+
     pub fn dynamic_filters(mut self, dynamic_filters: bool) -> Self {
         self.dynamic_filters = dynamic_filters;
         self
+    }
+
+    /// Remote and bridge tasks own both halves for the whole registration.
+    /// Local callers can keep publishing independently of their receiver.
+    pub(crate) fn build_managed(self) -> Result<(LinkTx, LinkRx, Notification), LinkError> {
+        let (tx, mut rx, ack) = self.build()?;
+        rx.disconnect_on_drop = true;
+        Ok((tx, rx, ack))
     }
 
     pub fn build(self) -> Result<(LinkTx, LinkRx, Notification), LinkError> {
@@ -108,11 +130,15 @@ impl<'a> LinkBuilder<'a> {
             self.dynamic_filters,
         );
 
+        if let Some(interval) = self.session_expiry_interval {
+            connection.session_expiry_interval = interval;
+        }
         connection
             .last_will(self.last_will, self.last_will_properties)
             .topic_alias_max(self.topic_alias_max);
         let incoming = Incoming::new(connection.client_id.to_owned());
-        let (outgoing, link_rx) = Outgoing::new(connection.client_id.to_owned());
+        let (outgoing, link_rx) =
+            Outgoing::new(connection.client_id.to_owned(), self.receive_maximum);
         let outgoing_data_buffer = outgoing.buffer();
         let incoming_data_buffer = incoming.buffer();
 
@@ -125,7 +151,10 @@ impl<'a> LinkBuilder<'a> {
         self.router_tx.send((0, event))?;
 
         link_rx.recv()?;
-        let notification = outgoing_data_buffer.lock().pop_front().unwrap();
+        let notification = outgoing_data_buffer
+            .lock()
+            .pop_front()
+            .ok_or(LinkError::NotConnectionAck)?;
 
         // Right now link identifies failure with dropped rx in router,
         // which is probably ok. We need this here to get id assigned by router
@@ -146,6 +175,53 @@ pub struct LinkTx {
     recv_buffer: Arc<Mutex<VecDeque<Packet>>>,
 }
 
+// LinkTx has exclusive producer access while sending. The router can take
+// the entire batch on a prior wakeup, but never removes a single packet.
+struct PendingPacket<'a> {
+    buffer: &'a Mutex<VecDeque<Packet>>,
+    len: usize,
+}
+
+impl PendingPacket<'_> {
+    fn commit(mut self) -> usize {
+        mem::take(&mut self.len)
+    }
+}
+
+impl Drop for PendingPacket<'_> {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            let mut buffer = self.buffer.lock();
+            if buffer.len() == self.len {
+                buffer.pop_back();
+            }
+        }
+    }
+}
+
+fn subscribe_packet(filter: String) -> Packet {
+    let filters = vec![Filter {
+        path: filter,
+        qos: QoS::AtMostOnce,
+        nolocal: false,
+        preserve_retain: false,
+        retain_forward_rule: RetainForwardRule::Never,
+    }];
+
+    let subscribe = Subscribe { pkid: 0, filters };
+
+    Packet::Subscribe(subscribe, None)
+}
+
+fn unsubscribe_packet(filter: String) -> Packet {
+    let unsubscribe = Unsubscribe {
+        pkid: 0,
+        filters: vec![filter],
+    };
+
+    Packet::Unsubscribe(unsubscribe, None)
+}
+
 impl LinkTx {
     pub fn new(
         connection_id: ConnectionId,
@@ -163,47 +239,41 @@ impl LinkTx {
         self.recv_buffer.lock()
     }
 
-    /// Send raw device data
-    fn push(&mut self, data: Packet) -> Result<usize, LinkError> {
-        let len = {
-            let mut buffer = self.recv_buffer.lock();
-            buffer.push_back(data);
-            buffer.len()
-        };
-
-        self.router_tx
-            .send((self.connection_id, Event::DeviceData))?;
-
-        Ok(len)
+    fn enqueue(&self, data: Packet) -> PendingPacket<'_> {
+        let mut buffer = self.recv_buffer.lock();
+        buffer.push_back(data);
+        PendingPacket {
+            buffer: &self.recv_buffer,
+            len: buffer.len(),
+        }
     }
 
-    /// Send raw device data
-    pub async fn send(&mut self, data: Packet) -> Result<usize, LinkError> {
-        let len = {
-            let mut buffer = self.recv_buffer.lock();
-            buffer.push_back(data);
-            buffer.len()
-        };
-
+    fn push(&mut self, data: Packet) -> Result<usize, LinkError> {
+        let pending = self.enqueue(data);
         self.router_tx
             .send((self.connection_id, Event::DeviceData))?;
+        Ok(pending.commit())
+    }
 
-        Ok(len)
+    /// Waits for router capacity without blocking the runtime. Cancelling
+    /// removes the packet unless the router already took it with an earlier batch.
+    pub async fn send(&mut self, data: Packet) -> Result<usize, LinkError> {
+        let pending = self.enqueue(data);
+        self.notify().await?;
+        Ok(pending.commit())
     }
 
     fn try_push(&mut self, data: Packet) -> Result<usize, LinkError> {
-        let len = {
-            let mut buffer = self.recv_buffer.lock();
-            buffer.push_back(data);
-            buffer.len()
-        };
-
+        // The router takes this same lock to drain the batch. Reserve the
+        // wakeup first so a failed try_send never publishes a rejected packet.
+        let mut buffer = self.recv_buffer.lock();
         self.router_tx
             .try_send((self.connection_id, Event::DeviceData))?;
-        Ok(len)
+        buffer.push_back(data);
+        Ok(buffer.len())
     }
 
-    pub(crate) async fn notify(&mut self) -> Result<(), LinkError> {
+    pub(crate) async fn notify(&self) -> Result<(), LinkError> {
         self.router_tx
             .send_async((self.connection_id, Event::DeviceData))
             .await?;
@@ -217,17 +287,8 @@ impl LinkTx {
         S: Into<Bytes>,
         V: Into<Bytes>,
     {
-        let publish = Publish {
-            dup: false,
-            qos: QoS::AtMostOnce,
-            retain: false,
-            topic: topic.into(),
-            pkid: 0,
-            payload: payload.into(),
-        };
-
-        let len = self.push(Packet::Publish(publish, None))?;
-        Ok(len)
+        let publish = Publish::new(topic.into(), payload.into(), false);
+        self.push(Packet::Publish(publish, None))
     }
 
     /// Sends a MQTT Publish to the router
@@ -236,72 +297,28 @@ impl LinkTx {
         S: Into<Bytes>,
         V: Into<Bytes>,
     {
-        let publish = Publish {
-            dup: false,
-            qos: QoS::AtMostOnce,
-            retain: false,
-            topic: topic.into(),
-            pkid: 0,
-            payload: payload.into(),
-        };
-
-        let len = self.try_push(Packet::Publish(publish, None))?;
-        // TODO: Remote item in buffer after failure and write unittest
-        Ok(len)
+        let publish = Publish::new(topic.into(), payload.into(), false);
+        self.try_push(Packet::Publish(publish, None))
     }
 
     /// Sends a MQTT Subscribe to the eventloop
     pub fn subscribe<S: Into<String>>(&mut self, filter: S) -> Result<usize, LinkError> {
-        let filters = vec![Filter {
-            path: filter.into(),
-            qos: QoS::AtMostOnce,
-            nolocal: false,
-            preserve_retain: false,
-            retain_forward_rule: RetainForwardRule::Never,
-        }];
-
-        let subscribe = Subscribe { pkid: 0, filters };
-
-        let len = self.push(Packet::Subscribe(subscribe, None))?;
-        Ok(len)
+        self.push(subscribe_packet(filter.into()))
     }
 
     /// Sends a MQTT Subscribe to the eventloop
     pub fn try_subscribe<S: Into<String>>(&mut self, filter: S) -> Result<usize, LinkError> {
-        let filters = vec![Filter {
-            path: filter.into(),
-            qos: QoS::AtMostOnce,
-            nolocal: false,
-            preserve_retain: false,
-            retain_forward_rule: RetainForwardRule::Never,
-        }];
-
-        let subscribe = Subscribe { pkid: 0, filters };
-
-        let len = self.try_push(Packet::Subscribe(subscribe, None))?;
-        Ok(len)
+        self.try_push(subscribe_packet(filter.into()))
     }
 
     /// Sends a MQTT Unsubscribe to the eventloop
     pub fn unsubscribe<S: Into<String>>(&mut self, filter: S) -> Result<usize, LinkError> {
-        let unsubscribe = Unsubscribe {
-            pkid: 0,
-            filters: vec![filter.into()],
-        };
-
-        let len = self.push(Packet::Unsubscribe(unsubscribe, None))?;
-        Ok(len)
+        self.push(unsubscribe_packet(filter.into()))
     }
 
     /// Sends a MQTT Unsubscribe to the eventloop
     pub fn try_unsubscribe<S: Into<String>>(&mut self, filter: S) -> Result<usize, LinkError> {
-        let unsubscribe = Unsubscribe {
-            pkid: 0,
-            filters: vec![filter.into()],
-        };
-
-        let len = self.try_push(Packet::Unsubscribe(unsubscribe, None))?;
-        Ok(len)
+        self.try_push(unsubscribe_packet(filter.into()))
     }
 
     /// Request to get device shadow
@@ -317,11 +334,24 @@ impl LinkTx {
 
 #[derive(Debug)]
 pub struct LinkRx {
+    disconnect_on_drop: bool,
     connection_id: ConnectionId,
     router_tx: Sender<(ConnectionId, Event)>,
     router_rx: Receiver<()>,
     send_buffer: Arc<Mutex<VecDeque<Notification>>>,
     cache: VecDeque<Notification>,
+}
+
+impl Drop for LinkRx {
+    fn drop(&mut self) {
+        if self.disconnect_on_drop && !self.router_rx.is_disconnected() {
+            // Shutdown may already have cancelled this task's runtime. The
+            // router runs on its own thread and must see cleanup even if the
+            // bounded queue is temporarily full.
+            let event = Event::Disconnect(Arc::clone(&self.send_buffer));
+            let _ = self.router_tx.send((self.connection_id, event));
+        }
+    }
 }
 
 impl LinkRx {
@@ -332,6 +362,7 @@ impl LinkRx {
         outgoing_data_buffer: Arc<Mutex<VecDeque<Notification>>>,
     ) -> LinkRx {
         LinkRx {
+            disconnect_on_drop: false,
             connection_id,
             router_tx,
             router_rx,
@@ -418,10 +449,91 @@ impl LinkRx {
 
 #[cfg(test)]
 mod test {
-    use super::LinkTx;
+    use super::{LinkError, LinkTx};
+    use crate::protocol::Packet;
     use flume::bounded;
     use parking_lot::Mutex;
     use std::{collections::VecDeque, sync::Arc, thread};
+
+    #[test]
+    fn stale_cleanup_cannot_disconnect_a_reused_slot() {
+        use super::LinkBuilder;
+        use crate::{
+            Router, RouterConfig,
+            router::{Event, Notification},
+        };
+        let router = Router::new(
+            0,
+            RouterConfig {
+                max_connections: 1,
+                max_outgoing_packet_count: 16,
+                max_segment_count: 1,
+                max_segment_size: 1024,
+                ..Default::default()
+            },
+        )
+        .spawn();
+        let (_, old, _) = LinkBuilder::new("old", router.clone())
+            .build_managed()
+            .unwrap();
+        let slot = old.id();
+        let stale = Event::Disconnect(old.send_buffer.clone());
+        drop(old);
+        let (mut tx, mut rx, _) = LinkBuilder::new("new", router.clone())
+            .build_managed()
+            .unwrap();
+        assert_eq!(rx.id(), slot);
+        router.send((slot, stale)).unwrap();
+        tx.subscribe("alive").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        assert!(matches!(
+            rx.recv_deadline(deadline).unwrap(),
+            Some(Notification::DeviceAck(_))
+        ));
+    }
+
+    #[test]
+    fn rejected_packets_never_reach_the_shared_buffer() {
+        let (sender, receiver) = bounded(1);
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let mut tx = LinkTx::new(1, sender, buffer.clone());
+        tx.try_publish("a", "accepted").unwrap();
+        assert!(matches!(
+            tx.try_publish("a", "rejected"),
+            Err(LinkError::TrySend(_))
+        ));
+        assert!(tx.try_subscribe("a").is_err());
+        assert!(tx.try_unsubscribe("a").is_err());
+        drop(receiver);
+        assert!(tx.try_publish("a", "closed").is_err());
+        let mut pending = buffer.lock();
+        assert_eq!(pending.len(), 1);
+        let Packet::Publish(publish, _) = pending.pop_front().unwrap() else {
+            panic!("expected publish")
+        };
+        assert_eq!(publish.payload, "accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_send_leaves_previous_packets_intact() {
+        let (sender, receiver) = bounded(1);
+        let mut tx = LinkTx::new(1, sender, Arc::default());
+        tx.try_publish("a", "accepted").unwrap();
+        let ping = || Packet::PingReq(crate::protocol::PingReq);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), tx.send(ping()))
+                .await
+                .is_err()
+        );
+        assert_eq!(tx.buffer().len(), 1);
+        assert!(matches!(tx.buffer().front(), Some(Packet::Publish(..))));
+        receiver.try_recv().unwrap();
+        assert_eq!(tx.send(ping()).await.unwrap(), 2);
+        drop(receiver);
+        assert!(tx.send(ping()).await.is_err());
+        assert!(tx.publish("a", "closed").is_err());
+        assert_eq!(tx.buffer().len(), 2);
+    }
 
     #[test]
     fn push_sends_all_data_and_notifications_to_router() {

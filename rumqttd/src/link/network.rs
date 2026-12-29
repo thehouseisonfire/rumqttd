@@ -1,14 +1,12 @@
 use bytes::BytesMut;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::timeout,
-};
-
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
 };
-use tokio::time::{Duration, error::Elapsed};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::{Duration, Instant, timeout_at},
+};
 
 use crate::protocol::{self, Packet, Protocol};
 
@@ -18,8 +16,8 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("Invalid data = {0}")]
     Protocol(#[from] protocol::Error),
-    #[error["Keep alive timeout"]]
-    KeepAlive(#[from] Elapsed),
+    #[error("Keep alive timeout")]
+    KeepAlive,
 }
 
 /// Network transforms packets <-> frames efficiently. It takes
@@ -37,9 +35,10 @@ pub struct Network<P> {
     /// Maximum connection buffer count. TODO: Change this to use bytes for deterministicness
     max_connection_buffer_len: usize,
     /// Keep alive timeout
-    keepalive: Duration,
+    keepalive: Option<Duration>,
+    deadline: Option<Instant>,
     /// Protocol
-    protocol: P,
+    pub(super) protocol: P,
 }
 
 impl<P: Protocol> Network<P> {
@@ -55,40 +54,35 @@ impl<P: Protocol> Network<P> {
             write: BytesMut::with_capacity(10 * 1024),
             max_incoming_size,
             max_connection_buffer_len,
-            // Overwritten by keepalive value in connect packet, otherwise we
-            // would wait indefinitely until we get a packet / network error
-            // when we call read.
-            keepalive: Duration::MAX,
+            keepalive: None,
+            deadline: None,
             protocol,
         }
     }
 
     pub fn set_keepalive(&mut self, keepalive: u16) {
-        let keepalive = Duration::from_secs(keepalive as u64);
-        self.keepalive = keepalive + keepalive.mul_f32(0.5);
+        self.keepalive =
+            (keepalive != 0).then(|| Duration::from_millis(u64::from(keepalive) * 1500));
+        self.packet_received();
     }
 
-    /// Reads more than 'required' bytes to frame a packet into self.read buffer
-    async fn read_bytes(&mut self, required: usize) -> io::Result<usize> {
-        // TODO: Fix this cancellation bug and write unit test
-        let mut total_read = 0;
-        loop {
-            let read = self.socket.read_buf(&mut self.read).await?;
-            if 0 == read {
-                let error = if self.read.is_empty() {
+    fn packet_received(&mut self) {
+        self.deadline = self.keepalive.map(|interval| Instant::now() + interval);
+    }
+
+    /// The buffer and deadline outlive a cancelled read in the remote link's select loop.
+    async fn read_bytes(&mut self, required: usize) -> io::Result<()> {
+        let start = self.read.len();
+        while self.read.len() - start < required {
+            if self.socket.read_buf(&mut self.read).await? == 0 {
+                return Err(if self.read.is_empty() {
                     io::Error::new(ErrorKind::ConnectionAborted, "connection closed by peer")
                 } else {
                     io::Error::new(ErrorKind::ConnectionReset, "connection reset by peer")
-                };
-
-                return Err(error);
-            }
-
-            total_read += read;
-            if total_read >= required {
-                return Ok(total_read);
+                });
             }
         }
+        Ok(())
     }
 
     /// Waits on network for 1 packet
@@ -99,19 +93,36 @@ impl<P: Protocol> Network<P> {
                 &mut self.read,
                 self.max_incoming_size,
             ) {
-                Ok(packet) => return Ok(packet),
+                Ok(packet) => {
+                    self.packet_received();
+                    return Ok(packet);
+                }
                 Err(protocol::Error::InsufficientBytes(required)) => required,
                 Err(e) => return Err(e.into()),
             };
 
-            // read more packets until a frame can be created. This function
-            // blocks until a frame can be created. Use this in a select! branch
-            timeout(self.keepalive, self.read_bytes(required)).await??;
+            match self.deadline {
+                Some(deadline) => {
+                    // timeout_at polls the socket first. Check both a resumed
+                    // frame and a pending read woken after its deadline.
+                    if Instant::now() >= deadline {
+                        return Err(Error::KeepAlive);
+                    }
+                    timeout_at(deadline, self.read_bytes(required))
+                        .await
+                        .map_err(|_| Error::KeepAlive)??;
+                    if Instant::now() >= deadline {
+                        return Err(Error::KeepAlive);
+                    }
+                }
+                None => self.read_bytes(required).await?,
+            }
         }
     }
 
     /// Decode buffered packets up to and including the first DISCONNECT.
     pub fn readv(&mut self, packets: &mut VecDeque<Packet>) -> Result<usize, Error> {
+        let initial_len = packets.len();
         while !matches!(packets.back(), Some(Packet::Disconnect(..))) {
             match self
                 .protocol
@@ -126,6 +137,9 @@ impl<P: Protocol> Network<P> {
                 Err(protocol::Error::InsufficientBytes(_)) => break,
                 Err(e) => return Err(io::Error::new(ErrorKind::InvalidData, e.to_string()).into()),
             }
+        }
+        if packets.len() != initial_len {
+            self.packet_received();
         }
         Ok(packets.len())
     }
@@ -158,6 +172,65 @@ impl<T> N for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 mod tests {
     use super::*;
     use crate::protocol::{Disconnect, DisconnectReasonCode, v4::V4, v5::V5};
+    use tokio::time::timeout;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_read_preserves_partial_frame_and_keepalive_deadline() {
+        check_deadline(V4).await;
+        check_deadline(V5).await;
+    }
+
+    async fn check_deadline(protocol: impl Protocol) {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut network = Network::new(Box::new(socket), 1024, 16, protocol);
+        network.set_keepalive(2);
+        peer.write_all(&[0xc0]).await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), network.read())
+                .await
+                .is_err()
+        );
+        peer.write_all(&[0]).await.unwrap();
+        assert!(matches!(network.read().await, Ok(Packet::PingReq(_))));
+
+        // Outgoing traffic can cancel the read branch of select repeatedly.
+        let last_packet = tokio::time::Instant::now();
+        assert!(
+            timeout(Duration::from_secs(2), network.read())
+                .await
+                .is_err()
+        );
+        assert!(matches!(network.read().await, Err(Error::KeepAlive)));
+        assert_eq!(last_packet.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_ping_cannot_restart_an_expired_keepalive() {
+        for cancelled in [false, true] {
+            check_late_ping(V4, cancelled).await;
+            check_late_ping(V5, cancelled).await;
+        }
+    }
+
+    async fn check_late_ping(protocol: impl Protocol, cancelled: bool) {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut network = Network::new(Box::new(socket), 1024, 16, protocol);
+        network.set_keepalive(2);
+        peer.write_all(&[0xc0]).await.unwrap();
+        let mut read = Box::pin(network.read());
+        assert!(timeout(Duration::from_secs(1), &mut read).await.is_err());
+        if cancelled {
+            drop(read);
+            tokio::time::advance(Duration::from_secs(3)).await;
+            peer.write_all(&[0]).await.unwrap();
+            assert!(matches!(network.read().await, Err(Error::KeepAlive)));
+        } else {
+            // Both the timer and the last byte are ready at the next poll.
+            tokio::time::advance(Duration::from_secs(3)).await;
+            peer.write_all(&[0]).await.unwrap();
+            assert!(matches!(read.await, Err(Error::KeepAlive)));
+        }
+    }
 
     #[tokio::test]
     async fn final_disconnect_flushes_a_buffered_transport() {

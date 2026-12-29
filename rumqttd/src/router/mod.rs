@@ -21,6 +21,7 @@ mod routing;
 mod scheduler;
 pub(crate) mod shared_subs;
 mod waiters;
+mod wills;
 
 pub use alertlog::Alert;
 pub use connection::Connection;
@@ -51,8 +52,9 @@ pub enum Event {
     Ready,
     /// Data for native commitlog
     DeviceData,
-    /// Disconnection request
-    Disconnect,
+    /// A worker dropped its registration. Its buffer identifies the owner
+    /// even if the numeric connection slot has already been reused.
+    Disconnect(iobufs::OutgoingBuffer),
     /// Shadow
     Shadow(ShadowRequest),
     /// Collect and send alerts to all alerts links
@@ -61,8 +63,6 @@ pub enum Event {
     SendMeters,
     /// Get metrics of a connection or all connections
     PrintStatus(Print),
-    /// Publish Will message
-    PublishWill((String, Option<String>)),
 }
 
 /// Notification from router to connection
@@ -195,8 +195,8 @@ pub struct DataRequest {
     pub read_count: usize,
     /// Maximum count of payload buffer per replica
     max_count: usize,
-    pub(crate) forward_retained: bool,
-    pub(crate) group: Option<String>,
+    #[serde(skip)]
+    pub(super) retained: Vec<std::sync::Arc<logs::PublishData>>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,9 +292,10 @@ pub struct IncomingMeter {
 
 impl IncomingMeter {
     pub fn register_publish(&mut self, publish: &Publish) -> Result<(), std::str::Utf8Error> {
-        let meter = {
-            let topic = std::str::from_utf8(&publish.topic)?.to_string();
-            self.publishes.entry(topic).or_default()
+        let topic = std::str::from_utf8(&publish.topic)?;
+        let meter = match self.publishes.get_mut(topic) {
+            Some(meter) => meter,
+            None => self.publishes.entry(topic.to_owned()).or_default(),
         };
         meter.count += 1;
         meter.size += publish.len();

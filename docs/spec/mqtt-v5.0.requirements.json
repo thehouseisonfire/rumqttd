@@ -192,7 +192,10 @@
       "summary": "If a CONNECT packet is received with Clean Start set to 0 and there is a Session associated with the Client Identifier, the Server MUST resume communications with the Client based on state from the existing Session . If a CONNECT packet is received with Clean Start set to 0 an...",
       "source_anchor": "_Clean_Start",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "test_coverage": "rumqttd/tests/sessions.rs::resumed_v5_subscription_preserves_its_identifier",
+      "scope": "A queued message reaches a resumed session with its original subscription identifier."
     },
     {
       "id": "MQTT-3.1.2-6",
@@ -223,7 +226,7 @@
       "source_anchor": "_Will_Flag",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_last_will",
+      "evidence": "rumqttd/src/router/routing.rs::handle_device_payload",
       "test_coverage": "rumqttd/tests/protocol.rs::batched_disconnect_delivers_final_publish_and_discards_will",
       "scope": "QoS 0 Will with no delay. A normal DISCONNECT suppresses delivery to a subscriber on the other protocol version. An abrupt close triggers delivery."
     },
@@ -365,7 +368,10 @@
       "summary": "If the Keep Alive value is non-zero and the Server does not receive an MQTT Control Packet from the Client within one and a half times the Keep Alive time period, it MUST close the Network Connection to the Client as if the network had failed .",
       "source_anchor": "_Figure_3.5_Keep",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/link/network.rs::read",
+      "test_coverage": "rumqttd/src/link/network.rs::cancelled_read_preserves_partial_frame_and_keepalive_deadline",
+      "scope": "A partial PINGREQ survives cancellation. The read times out at 1.5 times the configured interval after the last complete packet despite another cancelled read."
     },
     {
       "id": "MQTT-3.1.2-23",
@@ -375,7 +381,10 @@
       "summary": "The Client and Server MUST store the Session State after the Network Connection is closed if the Session Expiry Interval is greater than 0 .",
       "source_anchor": "_Toc471483565",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::handle_disconnection",
+      "test_coverage": "rumqttd/tests/protocol.rs::v5_clean_start_and_session_expiry_are_independent",
+      "scope": "A Clean Start connection with a positive expiry keeps a subscription across a normal disconnect. A subsequent connection with no expiry interval resumes it once."
     },
     {
       "id": "MQTT-3.1.2-24",
@@ -535,7 +544,10 @@
       "summary": "The Server delays publishing the Client’s Will Message until the Will Delay Interval has passed or the Session ends, whichever happens first. If a new Network Connection to this Session is made before the Will Delay Interval has passed, the Server MUST NOT send the Will Message .",
       "source_anchor": "_Will_Delay_Interval_1",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/wills.rs::reconnect",
+      "test_coverage": "rumqttd/src/router/wills.rs::reconnect_cancels_only_an_unexpired_will_for_the_same_session",
+      "scope": "The router cancels a pending Will on session resumption before the deadline. A clean start or an expired deadline releases the Will for publication."
     },
     {
       "id": "MQTT-3.1.3-10",
@@ -947,7 +959,10 @@
       "summary": "If the RETAIN flag is 0 in a PUBLISH packet sent by a Client to a Server, the Server MUST NOT store the message as a retained message and MUST NOT remove or replace any existing retained message .",
       "source_anchor": "_Toc385349265",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/logs.rs::append_publication",
+      "test_coverage": "rumqttd/tests/protocol.rs::empty_publish_only_clears_retained_state_with_retain_set",
+      "scope": "An empty QoS 1 publication with RETAIN clear preserves the stored message for a new subscriber. Setting RETAIN on the empty publication clears it."
     },
     {
       "id": "MQTT-3.3.1-9",
@@ -1047,7 +1062,10 @@
       "summary": "If present, the Four Byte value is the lifetime of the Application Message in seconds. If the Message Expiry Interval has passed and the Server has not managed to start onward delivery to a matching subscriber, then it MUST delete the copy of the message for that subscriber .",
       "source_anchor": "_Toc471483619",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::forward_device_data",
+      "test_coverage": "rumqttd/tests/sessions.rs::shared_subscribers_skip_consecutive_expired_records_without_another_wakeup",
+      "scope": "Resumed round-robin subscribers on both protocol versions skip expired records and receive the next live publication without another wakeup."
     },
     {
       "id": "MQTT-3.3.2-6",
@@ -1057,7 +1075,10 @@
       "summary": "The PUBLISH packet sent to a Client by the Server MUST contain a Message Expiry Interval set to the received value minus the time that the Application Message has been waiting in the Server . Refer to section 4.1 for details and limitations of stored state.",
       "source_anchor": "_Toc473620099",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/logs.rs::apply",
+      "test_coverage": "rumqttd/tests/sessions.rs::replay_reduces_expiry_even_after_the_deadline",
+      "scope": "An outbound QoS 1 retransmission carries the remaining Message Expiry Interval. An exchange already in progress continues with zero after expiry."
     },
     {
       "id": "MQTT-3.3.2-7",
@@ -1661,7 +1682,10 @@
       "summary": "It MUST stop adding any new messages which match the Topic Filters, for delivery to the Client .",
       "source_anchor": "_Toc473620212",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::handle_device_payload",
+      "test_coverage": "rumqttd/tests/sessions.rs::resumed_subscriptions_can_be_removed_independently",
+      "scope": "A resumed session removes an ordinary and a shared filter. A publication on the remaining filter confirms that the other two have stopped delivering."
     },
     {
       "id": "MQTT-3.10.4-3",
@@ -1701,7 +1725,10 @@
       "summary": "If a Server receives an UNSUBSCRIBE packet that contains multiple Topic Filters, it MUST process that packet as if it had received a sequence of multiple UNSUBSCRIBE packets, except that it sends just one UNSUBACK response .",
       "source_anchor": "_Toc473620212",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::handle_device_payload",
+      "test_coverage": "rumqttd/tests/sessions.rs::unsubscribe_removes_only_the_requested_filter_on_a_shared_log",
+      "scope": "One UNSUBACK reports success and a missing subscription in request order."
     },
     {
       "id": "MQTT-3.11.2-1",
@@ -1903,7 +1930,10 @@
       "summary": "The Client and Server MUST NOT discard the Session State while the Network Connection is open . The Server MUST discard the Session State when the Network Connection is closed and the Session Expiry Interval has passed .",
       "source_anchor": "_Storing_Session_State",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::run_inner",
+      "test_coverage": "rumqttd/tests/protocol.rs::disconnect_can_extend_or_shorten_a_nonzero_expiry",
+      "scope": "Two clients change their nonzero expiry intervals at DISCONNECT. Only the longer-lived session resumes after the shorter interval ends and its Will is published."
     },
     {
       "id": "MQTT-4.2-1",
@@ -2083,7 +2113,10 @@
       "summary": "Until it has received the corresponding PUBREL packet, the receiver MUST acknowledge any subsequent PUBLISH packet with the same Packet Identifier by sending a PUBREC. It MUST NOT cause duplicate messages to be delivered to any onward recipients in this case .",
       "source_anchor": "_Toc473620282",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/logs.rs::pubrec",
+      "test_coverage": "rumqttd/tests/sessions.rs::inbound_qos2_resumes_by_packet_id_and_delivers_once",
+      "scope": "The broker repeats PUBREC for a retransmitted PUBLISH on resumption and delivers each pending message once."
     },
     {
       "id": "MQTT-4.3.3-11",
@@ -2113,7 +2146,10 @@
       "summary": "MUST continue the QoS 2 acknowledgement sequence even if it has applied message expiry .",
       "source_anchor": "_Toc473620282",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/logs.rs::pubcomp",
+      "test_coverage": "rumqttd/tests/sessions.rs::expired_inbound_qos2_completes_without_delivery_on_resumption",
+      "scope": "After expiry and resumption a duplicate QoS 2 PUBLISH gets PUBREC and PUBREL gets PUBCOMP without onward delivery."
     },
     {
       "id": "MQTT-4.4.0-1",
@@ -2123,7 +2159,10 @@
       "summary": "When a Client reconnects with Clean Start set to 0 and a session is present, both the Client and Server MUST resend any unacknowledged PUBLISH packets (where QoS > 0) and PUBREL packets using their original Packet Identifiers.",
       "source_anchor": "_Message_delivery_retry",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/iobufs.rs::replay_pubrels",
+      "test_coverage": "rumqttd/tests/sessions.rs::resumed_qos2_replays_pubrel_before_new_deliveries",
+      "scope": "An outstanding PUBREL is resent with its original packet identifier before a queued publication on a resumed shared subscription."
     },
     {
       "id": "MQTT-4.4.0-2",
@@ -2333,7 +2372,10 @@
       "summary": "· If the Server is in the process of sending a QoS 2 message to its chosen subscribing Client and the connection to the Client breaks before delivery is complete, the Server MUST complete the delivery of the message to that Client when it reconnects as described in section 4.3.3.",
       "source_anchor": "_Toc473620306",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/iobufs.rs::replay_publishes",
+      "test_coverage": "rumqttd/tests/sessions.rs::shared_delivery_stays_with_its_session_while_other_members_progress",
+      "scope": "The selected subscriber resumes and completes its original QoS 2 exchange while another member has processed a later publication."
     },
     {
       "id": "MQTT-4.8.2-5",
@@ -2363,7 +2405,10 @@
       "summary": "The Client or Server MUST set its initial send quota to a non-zero value not exceeding the Receive Maximum .",
       "source_anchor": "_Hlk484158938",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/iobufs.rs::replay_publishes",
+      "test_coverage": "rumqttd/tests/sessions.rs::smaller_receive_maximum_drains_replay_before_fresh_publications",
+      "scope": "Reconnecting with Receive Maximum 1 defers the second unacknowledged QoS 1 publication until the first PUBACK."
     },
     {
       "id": "MQTT-4.9.0-2",
@@ -2373,7 +2418,10 @@
       "summary": "Each time the Client or Server sends a PUBLISH packet at QoS > 0, it decrements the send quota. If the send quota reaches zero, the Client or Server MUST NOT send any more PUBLISH packets with QoS > 0 . It MAY continue to send PUBLISH packets with QoS 0, or it MAY choose to su...",
       "source_anchor": "_Hlk484158938",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/iobufs.rs::register_pubrec",
+      "test_coverage": "rumqttd/tests/sessions.rs::fresh_qos2_quota_returns_on_pubcomp_or_negative_pubrec",
+      "scope": "A fresh QoS 2 delivery consumes the only slot until PUBCOMP or a negative PUBREC. A successful PUBREC keeps the slot occupied."
     },
     {
       "id": "MQTT-4.9.0-3",
@@ -2383,7 +2431,10 @@
       "summary": "Each time the Client or Server sends a PUBLISH packet at QoS > 0, it decrements the send quota. If the send quota reaches zero, the Client or Server MUST NOT send any more PUBLISH packets with QoS > 0 . It MAY continue to send PUBLISH packets with QoS 0, or it MAY choose to su...",
       "source_anchor": "_Hlk484158938",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/scheduler.rs::try_ready",
+      "test_coverage": "rumqttd/tests/sessions.rs::control_responses_continue_with_a_full_window_of_pubrels",
+      "scope": "PINGRESP, SUBACK and UNSUBACK flow while publication capacity is exhausted by pending PUBRELs. Both MQTT versions exercise the shared scheduler."
     },
     {
       "id": "MQTT-4.12.0-1",

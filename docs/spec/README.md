@@ -21,5 +21,5 @@ the entire obligation and its exceptions.
 For each covered requirement, identify the handling function in `evidence`
 and the test in `test_coverage` using `path::function`. Run
 `python3 scripts/check-spec.py` to compare the indexed IDs with the digest
-and verify those references. Run `cargo test --locked -p rumqttd-next --test protocol`
+and verify those references. Run `cargo test --locked -p rumqttd-next --lib --test protocol --test sessions`
 to exercise the evidence.

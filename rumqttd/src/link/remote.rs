@@ -7,7 +7,6 @@ use crate::router::{Event, Notification};
 use crate::{ConnectionId, ConnectionSettings};
 
 use flume::{RecvError, SendError, Sender, TrySendError};
-use std::cmp::min;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -52,12 +51,10 @@ pub enum Error {
 /// Orchestrates between Router and Network.
 pub struct RemoteLink<P> {
     connect: Connect,
-    pub(crate) connection_id: ConnectionId,
     network: Network<P>,
     link_tx: LinkTx,
     link_rx: LinkRx,
     notifications: VecDeque<Notification>,
-    pub(crate) will_delay_interval: u32,
 }
 
 impl<P: Protocol> RemoteLink<P> {
@@ -79,28 +76,37 @@ impl<P: Protocol> RemoteLink<P> {
         let clean_session = connect.clean_session;
 
         let topic_alias_max = props.as_ref().and_then(|p| p.topic_alias_max);
+        let receive_maximum = props
+            .as_ref()
+            .and_then(|p| p.receive_maximum)
+            .unwrap_or(u16::MAX);
+        if receive_maximum == 0 {
+            let ack = ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::ProtocolError,
+            };
+            network.write(Packet::ConnAck(ack, None)).await?;
+            return Err(Error::ConnectionAck("zero Receive Maximum".into()));
+        }
         let session_expiry = props
             .as_ref()
             .and_then(|p| p.session_expiry_interval)
-            .unwrap_or(0);
-
-        let delay_interval = lastwill_props
-            .as_ref()
-            .and_then(|f| f.delay_interval)
-            .unwrap_or(0);
-
-        // The Server delays publishing the Client’s Will Message until
-        // the Will Delay Interval has passed or the Session ends, whichever happens first
-        let will_delay_interval = min(session_expiry, delay_interval);
+            .unwrap_or_else(|| {
+                network
+                    .protocol
+                    .default_session_expiry_interval(clean_session)
+            });
 
         let (link_tx, link_rx, notification) = LinkBuilder::new(client_id, router_tx)
             .tenant_id(tenant_id)
             .clean_session(clean_session)
+            .session_expiry_interval(session_expiry)
+            .receive_maximum(receive_maximum)
             .last_will(lastwill)
             .last_will_properties(lastwill_props)
             .dynamic_filters(dynamic_filters)
             .topic_alias_max(topic_alias_max.unwrap_or(0))
-            .build()?;
+            .build_managed()?;
 
         let id = link_rx.id();
         Span::current().record("connection_id", id);
@@ -116,12 +122,10 @@ impl<P: Protocol> RemoteLink<P> {
 
         Ok(RemoteLink {
             connect,
-            connection_id: id,
             network,
             link_tx,
             link_rx,
             notifications: VecDeque::with_capacity(100),
-            will_delay_interval,
         })
     }
 
@@ -306,6 +310,51 @@ mod tests {
             external_auth: None,
             dynamic_filters: false,
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_connack_write_releases_registration() {
+        use super::{Network, RemoteLink};
+        use crate::{
+            Router, RouterConfig,
+            local::LinkBuilder,
+            protocol::{Connect, Packet, v4::V4},
+        };
+        use std::time::Duration;
+        let router = Router::new(
+            0,
+            RouterConfig {
+                max_connections: 1,
+                max_outgoing_packet_count: 16,
+                max_segment_count: 1,
+                max_segment_size: 1024,
+                ..Default::default()
+            },
+        )
+        .spawn();
+        let (socket, mut peer) = tokio::io::duplex(1);
+        let network = Network::new(Box::new(socket), 1024, 16, V4);
+        let connect = Connect {
+            keep_alive: 30,
+            client_id: "remote".into(),
+            clean_session: true,
+        };
+        let packet = Packet::Connect(connect, None, None, None, None);
+        let mut connecting = Box::pin(RemoteLink::new(
+            router.clone(),
+            None,
+            network,
+            packet,
+            false,
+            None,
+        ));
+        use tokio::io::AsyncReadExt;
+        tokio::select! {
+            _ = &mut connecting => panic!("CONNACK cannot fit in the socket"),
+            byte = tokio::time::timeout(Duration::from_secs(2), peer.read_u8()) => assert_eq!(byte.unwrap().unwrap(), 0x20),
+        }
+        drop(connecting);
+        LinkBuilder::new("other", router).build().unwrap();
     }
 
     fn login() -> Login {

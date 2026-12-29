@@ -66,20 +66,26 @@ pub struct CommitLog<T> {
     segments: VecDeque<Segment<T>>,
 }
 
+/// Check segment limits without allocating a log.
+pub fn validate_limits(max_segment_size: usize, max_mem_segments: usize) -> io::Result<()> {
+    if max_segment_size < 1024 || max_mem_segments == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected at least one segment and a segment size of at least 1024 bytes",
+        ));
+    }
+
+    Ok(())
+}
+
 impl<T> CommitLog<T>
 where
     T: Storage + Clone,
 {
     /// Creates a log with at least one segment of at least 1024 bytes.
     pub fn new(max_segment_size: usize, max_mem_segments: usize) -> io::Result<Self> {
-        if max_segment_size < 1024 || max_mem_segments == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected at least one segment and a segment size of at least 1024 bytes",
-            ));
-        }
-
-        let mut segments = VecDeque::with_capacity(max_mem_segments);
+        validate_limits(max_segment_size, max_mem_segments)?;
+        let mut segments = VecDeque::new();
         segments.push_back(Segment::new());
 
         Ok(Self {

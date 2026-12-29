@@ -36,6 +36,119 @@ async fn qos_one_publish_reaches_other_protocol_at_granted_qos() {
 }
 
 #[tokio::test]
+async fn publish_properties_reach_only_v5_subscribers() {
+    let listeners = start().await;
+    let mut v4 = connect(listeners.v4, V4, b'a', true, false).await;
+    let mut v5 = connect(listeners.v5, V5, b'b', true, false).await;
+    subscribe(&mut v4, V4).await;
+    subscribe(&mut v5, V5).await;
+
+    // Retained QoS 1 publication with Content Type "x".
+    let mut publisher = connect(listeners.v5, V5, b'p', true, false).await;
+    send(
+        &mut publisher,
+        0x33,
+        b"\x00\x03a/b\x00\x01\x04\x03\x00\x01xsaved",
+    )
+    .await;
+    assert_eq!(read(&mut publisher, 0x40).await, [0, 1]);
+    assert_eq!(
+        read(&mut v5, 0x30).await,
+        b"\x00\x03a/b\x04\x03\x00\x01xsaved"
+    );
+    assert_eq!(read(&mut v4, 0x30).await, b"\x00\x03a/bsaved");
+
+    let mut late = connect(listeners.v4, V4, b'c', true, false).await;
+    subscribe(&mut late, V4).await;
+    assert_eq!(read(&mut late, 0x31).await, b"\x00\x03a/bsaved");
+}
+
+async fn connect_v5_with_will(
+    addr: std::net::SocketAddr,
+    id: u8,
+    expiry: u32,
+    delay: u32,
+) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    // Clean Start, Session Expiry Interval and Will Delay Interval.
+    let mut body = b"\x00\x04MQTT\x05\x06\x00\x1e\x05\x11".to_vec();
+    body.extend(expiry.to_be_bytes());
+    body.extend([0, 1, id, 5, 0x18]);
+    body.extend(delay.to_be_bytes());
+    body.extend_from_slice(b"\x00\x03a/b\x00\x01");
+    body.push(id);
+    send(&mut stream, 0x10, &body).await;
+    assert_eq!(&read(&mut stream, 0x20).await[..2], [0, 0]);
+    stream
+}
+
+#[tokio::test]
+async fn disconnect_with_will_uses_final_session_expiry_for_v4_delivery() {
+    for (delay, disconnect, present) in
+        [(0, &[4][..], true), (30, &[4, 5, 0x11, 0, 0, 0, 0], false)]
+    {
+        let listeners = start().await;
+        let mut subscriber = connect(listeners.v4, V4, b's', true, false).await;
+        subscribe(&mut subscriber, V4).await;
+        let mut publisher = connect_v5_with_will(listeners.v5, b'p', 60, delay).await;
+        send(&mut publisher, 0xe0, disconnect).await;
+        expect_closed(&mut publisher).await;
+        assert_eq!(read(&mut subscriber, 0x30).await, b"\x00\x03a/bp");
+        send(&mut subscriber, 0xc0, &[]).await;
+        assert!(read(&mut subscriber, 0xd0).await.is_empty());
+        let _next = connect(listeners.v5, V5, b'p', false, present).await;
+    }
+}
+
+#[tokio::test]
+async fn disconnect_can_extend_or_shorten_a_nonzero_expiry() {
+    let listeners = start().await;
+    let mut subscriber = connect(listeners.v4, V4, b's', true, false).await;
+    subscribe(&mut subscriber, V4).await;
+    let mut extended = connect_v5_with_will(listeners.v5, b'p', 1, 30).await;
+    send(&mut extended, 0xe0, &[4, 5, 0x11, 0, 0, 0, 60]).await;
+    expect_closed(&mut extended).await;
+
+    // This Will becomes due after p's original expiry. It must arrive first.
+    let mut shortened = connect_v5_with_will(listeners.v5, b'q', 60, 30).await;
+    send(&mut shortened, 0xe0, &[4, 5, 0x11, 0, 0, 0, 1]).await;
+    expect_closed(&mut shortened).await;
+    assert_eq!(read(&mut subscriber, 0x30).await, b"\x00\x03a/bq");
+    let _fresh = connect(listeners.v5, V5, b'q', false, false).await;
+    let mut resumed = connect(listeners.v5, V5, b'p', false, true).await;
+    send(&mut resumed, 0x30, b"\x00\x03a/b\x00resumed").await;
+    assert_eq!(read(&mut subscriber, 0x30).await, b"\x00\x03a/bresumed");
+}
+
+#[tokio::test]
+async fn disconnect_cannot_extend_zero_expiry_or_suppress_the_will_on_protocol_error() {
+    let listeners = start().await;
+    let mut subscriber = connect(listeners.v4, V4, b's', true, false).await;
+    subscribe(&mut subscriber, V4).await;
+    let mut publisher = connect_v5_with_will(listeners.v5, b'p', 0, 30).await;
+    send(&mut publisher, 0xe0, &[0, 5, 0x11, 0, 0, 0, 60]).await;
+    assert_eq!(read(&mut publisher, 0xe0).await, [0x82]);
+    expect_closed(&mut publisher).await;
+    assert_eq!(read(&mut subscriber, 0x30).await, b"\x00\x03a/bp");
+    let _fresh = connect(listeners.v5, V5, b'p', false, false).await;
+}
+
+#[tokio::test]
+async fn v5_clean_start_and_session_expiry_are_independent() {
+    let addr = start().await.v5;
+    let mut first = connect_v5_with_will(addr, b'p', 60, 30).await;
+    subscribe(&mut first, V5).await;
+    send(&mut first, 0xe0, &[]).await;
+    expect_closed(&mut first).await;
+    let mut resumed = connect(addr, V5, b'p', false, true).await;
+    send(&mut resumed, 0x30, b"\x00\x03a/b\x00resumed").await;
+    assert_eq!(read(&mut resumed, 0x30).await, b"\x00\x03a/b\x00resumed");
+    send(&mut resumed, 0xe0, &[]).await;
+    expect_closed(&mut resumed).await;
+    let _fresh = connect(addr, V5, b'p', false, false).await;
+}
+
+#[tokio::test]
 async fn batched_disconnect_delivers_final_publish_and_discards_will() {
     use std::time::Duration;
     use tokio::{
@@ -109,6 +222,39 @@ async fn retained_publish_survives_end_of_clean_v4_session() {
     let mut subscriber = connect(addr, V4, b's', true, false).await;
     subscribe(&mut subscriber, V4).await;
     assert_eq!(read(&mut subscriber, 0x31).await, b"\x00\x03a/bsaved");
+}
+
+#[tokio::test]
+async fn empty_publish_only_clears_retained_state_with_retain_set() {
+    let listeners = start().await;
+    for (addr, version) in [(listeners.v4, V4), (listeners.v5, V5)] {
+        let mut publisher = connect(addr, version, b'p', true, false).await;
+        for (id, header, payload) in [(1, 0x33, &b"saved"[..]), (2, 0x32, &[]), (3, 0x33, &[])] {
+            let mut body = b"\x00\x03a/b\x00".to_vec();
+            body.push(id);
+            if matches!(version, V5) {
+                body.push(0);
+            }
+            body.extend_from_slice(payload);
+            send(&mut publisher, header, &body).await;
+            assert_eq!(read(&mut publisher, 0x40).await, [0, id]);
+            if id == 1 {
+                continue;
+            }
+            let mut subscriber = connect(addr, version, b's', true, false).await;
+            subscribe(&mut subscriber, version).await;
+            if id == 2 {
+                let retained = read(&mut subscriber, 0x31).await;
+                assert!(retained.ends_with(b"saved"));
+            }
+            send(&mut subscriber, 0xc0, &[]).await;
+            assert!(read(&mut subscriber, 0xd0).await.is_empty());
+            send(&mut subscriber, 0xe0, &[]).await;
+            expect_closed(&mut subscriber).await;
+        }
+        send(&mut publisher, 0xe0, &[]).await;
+        expect_closed(&mut publisher).await;
+    }
 }
 
 #[tokio::test]

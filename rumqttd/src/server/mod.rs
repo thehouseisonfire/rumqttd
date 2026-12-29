@@ -1,10 +1,9 @@
-// use tokio::io::{AsyncRead, AsyncWrite};
-
+#[cfg(test)]
+#[path = "../../tests/support/blocking.rs"]
+mod blocking;
 mod broker;
 #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
 mod tls;
+mod workers;
 
-pub use broker::{Broker, LinkType, Server};
-
-// pub trait IO: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
-// impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> IO for T {}
+pub use broker::{Broker, Error as BrokerError, LinkType, Server};

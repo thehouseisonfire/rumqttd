@@ -44,11 +44,19 @@ pub enum Error {
     InvalidServerKey(String),
     #[error("Server private key file {0} not found")]
     ServerKeyNotFound(String),
-    #[error("CA file {0} no found")]
+    #[cfg(all(feature = "use-rustls", not(feature = "verify-client-cert")))]
+    #[error("Rustls capath requires the verify-client-cert feature")]
+    ClientVerificationDisabled,
+    #[cfg(feature = "verify-client-cert")]
+    #[error("the verify-client-cert feature requires a Rustls capath")]
+    MissingCaPath,
+    #[error("CA file {0} not found")]
     CaFileNotFound(String),
     #[cfg(not(feature = "use-native-tls"))]
+    #[error("native TLS requires the use-native-tls feature")]
     NativeTlsNotEnabled,
     #[cfg(not(feature = "use-rustls"))]
+    #[error("Rustls requires the use-rustls feature")]
     RustlsNotEnabled,
     #[error("Invalid tenant id = {0}")]
     InvalidTenantId(String),
@@ -185,17 +193,12 @@ impl TLSAcceptor {
     ) -> Result<TLSAcceptor, Error> {
         #[cfg(feature = "verify-client-cert")]
         let Some(ca_path) = ca_path else {
-            return Err(Error::CaFileNotFound(
-                "capath must be specified in config when verify-client-cert is enabled."
-                    .to_string(),
-            ));
+            return Err(Error::MissingCaPath);
         };
 
         #[cfg(not(feature = "verify-client-cert"))]
         if ca_path.is_some() {
-            tracing::warn!(
-                "verify-client-cert feature is disabled, CA cert will be ignored and no client authentication is done."
-            );
+            return Err(Error::ClientVerificationDisabled);
         }
 
         let (certs, key) = {
@@ -232,12 +235,9 @@ impl TLSAcceptor {
                 .add(ca_cert)
                 .map_err(|_| Error::InvalidCACert(ca_path.to_string()))?;
 
-            // This will only return an error if no trust anchors are provided or invalid CRLs are
-            // provided. We always provide a trust anchor, and don't provide any CRLs, so it is safe
-            // to unwrap.
             let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider)
                 .build()
-                .unwrap();
+                .map_err(|_| Error::InvalidCACert(ca_path.clone()))?;
             builder.with_client_cert_verifier(verifier)
         };
 

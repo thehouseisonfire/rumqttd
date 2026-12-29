@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `Broker::try_new` and `Router::try_new` for fallible construction and export `BrokerError`.
 - Serve pre-bound Tokio listeners through `Server::serve`.
 - Add server requirement indexes, TCP interoperability tests, and local fan-out and memory workloads.
 
@@ -17,10 +18,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Package the broker as `rumqttd-next` and the segmented log as `rumqttd-store-next`.
   The library and executable retain the name `rumqttd`.
 - Require Rust 1.89 and use edition 2024. Update the TLS and WebSocket dependencies.
+- Grow connection and segment storage on demand and reuse cached subscription matches.
 - Use shared MQTT topic helpers and reduce the size of router channel events.
+
+### Removed
+
+- Remove `Router::handle_last_will`. The router now manages Will delivery and cancellation automatically. See the [migration guide](../MIGRATION.md#will-handling-in-embedded-brokers).
 
 ### Fixed
 
+- Honor MQTT 5 Receive Maximum for fresh, retained and retransmitted publications on each connection.
+- Keep control responses flowing when the outgoing QoS window is full.
+- Preserve message expiry across QoS 2 handshakes, retained reads and session resumption.
+- Advance shared subscriptions past expired records so live messages can still be delivered.
+- Restore subscriptions, identifiers and pending QoS exchanges when resuming sessions.
+- Keep shared deliveries with the selected subscriber and preserve the group cursor across disconnects.
+- Remove only the requested subscriptions and send one UNSUBACK per request.
+- Apply the bridge timeout to TCP and TLS setup and start the PINGRESP timeout after writing PINGREQ.
+- Deliver MQTT 5 publications, retained messages and Wills to MQTT 3.1.1 subscribers without encoding properties.
+- Honor MQTT 5 session expiry independently of Clean Start and apply DISCONNECT changes to delayed Wills.
+- Reserve local bridge capacity before subscribing upstream and release it on rejected or timed-out handshakes.
+- Reconnect and resubscribe after bridge acknowledgement write failures while local MQTT listeners continue serving clients.
+- Release cancelled remote and bridge registrations without disconnecting clients that reused their slots.
+- Keep delayed Wills in the shared router so they survive listener shutdown and can be cancelled by session resumption.
+- Report router termination and unexpected worker exits as broker failures, even without metrics.
+- Reject Rustls `capath` when client certificate verification is unavailable.
+- Report invalid limits, unavailable TLS backends and listener bind failures during startup.
+- Reject late MQTT packets even when a pending or interrupted read has bytes ready at the keepalive deadline.
+- Release bound ports on startup failure and report worker errors and panics regardless of listener order.
+- Run each Prometheus exporter with its own recorder and Tokio runtime, independent of the embedding application.
+- Serve console requests without consuming an MQTT connection slot.
+- Prevent rejected local sends from leaving packets queued and let async sends wait for capacity without blocking the runtime.
+- Allow either metrics timer to run on its own.
+- Preserve retained messages when an empty PUBLISH or Will has RETAIN clear.
 - Flush MQTT 5 protocol errors before closing when a client sends DISCONNECT in the same batch.
 - Encode reason-only MQTT 5 DISCONNECT packets without a trailing byte.
 - Reject router benchmark batches that would expire unread records.

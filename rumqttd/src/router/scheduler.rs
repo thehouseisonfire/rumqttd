@@ -7,6 +7,7 @@ use tracing::trace;
 use super::DataRequest;
 use crate::{ConnectionId, Filter};
 
+#[derive(Default)]
 pub struct Scheduler {
     /// Subscriptions and matching topics maintained per connection
     pub trackers: Slab<Tracker>,
@@ -15,19 +16,16 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn with_capacity(capacity: usize) -> Scheduler {
-        Scheduler {
-            trackers: Slab::with_capacity(capacity),
-            readyqueue: VecDeque::with_capacity(capacity),
-        }
-    }
-
     pub fn add(&mut self, tracker: Tracker) -> ConnectionId {
         self.trackers.insert(tracker)
     }
 
     pub fn remove(&mut self, id: ConnectionId) -> Tracker {
-        self.trackers.remove(id)
+        let tracker = self.trackers.remove(id);
+        if tracker.status == Status::Ready {
+            self.readyqueue.retain(|&queued| queued != id);
+        }
+        tracker
     }
 
     /// Next connection which is ready to make progress
@@ -106,6 +104,7 @@ pub enum ScheduleReason {
     Init,
     NewFilter,
     FreshData,
+    ControlResponse,
     IncomingAck,
     Ready,
 }
@@ -161,10 +160,11 @@ impl Tracker {
                 self.status = Status::Ready;
                 Some(previous)
             }
-            // There might be a case where we got IncomingAck but our inflight wasn't full
-            // In case of QoS2, we need to send back PubRel ASAP,
-            // So we set status to Ready in case of IncomingAck unless reason in Busy
-            ScheduleReason::IncomingAck if previous != PauseReason::Busy => {
+            // A full publish window must still allow control packets. Busy
+            // means the transport itself is blocked, so wait for its wakeup.
+            ScheduleReason::ControlResponse | ScheduleReason::IncomingAck
+                if previous != PauseReason::Busy =>
+            {
                 self.status = Status::Ready;
                 Some(previous)
             }
@@ -219,7 +219,7 @@ impl Scheduler {
         let tracker_data_req = tracker.get_data_requests();
         let mut uniq = HashSet::with_capacity(tracker_data_req.len());
 
-        let all_uniq = tracker_data_req.iter().all(|x| uniq.insert(x.filter_idx));
+        let all_uniq = tracker_data_req.iter().all(|x| uniq.insert(&x.filter));
 
         if !all_uniq {
             Some(&tracker.data_requests)

@@ -1,6 +1,6 @@
 use super::Ack;
 use slab::Slab;
-use tracing::{info, trace};
+use tracing::{debug, info};
 
 use crate::protocol::{
     ConnAck, ConnAckProperties, PingResp, PubAck, PubComp, PubRec, PubRel, Publish,
@@ -12,23 +12,54 @@ use crate::{ConnectionId, Filter, Offset, RouterConfig, Topic};
 use rumqttd_store::{CommitLog, Position, Storage};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 type PubWithProp = (Publish, Option<PublishProperties>);
+pub(super) type PendingQos2 = HashMap<u16, PublishData>;
 
-#[derive(Clone)]
+/// The original deadline survives PUBREC, storage, and repeated connections.
+/// Only a packet about to go on the wire gets a reduced interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MessageExpiry(Option<Instant>);
+
+impl MessageExpiry {
+    fn new(properties: Option<&PublishProperties>, now: Instant) -> Self {
+        Self(
+            properties
+                .and_then(|p| p.message_expiry_interval)
+                .map(|seconds| now + Duration::from_secs(seconds.into())),
+        )
+    }
+
+    pub fn expired(self, now: Instant) -> bool {
+        self.0.is_some_and(|deadline| deadline <= now)
+    }
+
+    pub fn apply(self, properties: &mut Option<PublishProperties>, now: Instant) {
+        if let (Some(deadline), Some(properties)) = (self.0, properties) {
+            // Subtract whole elapsed seconds. A started exchange continues
+            // with interval zero even when the original deadline has passed.
+            let left = deadline.saturating_duration_since(now);
+            let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+            properties.message_expiry_interval = Some(seconds as u32);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishData {
     pub publish: Publish,
     pub properties: Option<PublishProperties>,
-    pub timestamp: Instant,
+    pub(super) expiry: MessageExpiry,
 }
 
 impl From<PubWithProp> for PublishData {
     fn from((publish, properties): PubWithProp) -> Self {
-        PublishData {
+        Self {
+            expiry: MessageExpiry::new(properties.as_ref(), Instant::now()),
             publish,
             properties,
-            timestamp: Instant::now(),
         }
     }
 }
@@ -41,41 +72,39 @@ impl Storage for PublishData {
     }
 }
 
-/// Stores 'device' data and 'actions' data in native commitlog
-/// organized by subscription filter. Device data is replicated
-/// while actions data is not
+/// Stores publications by subscription filter and tracks waiting consumers.
 pub struct DataLog {
     pub config: RouterConfig,
-    /// Native commitlog data organized by subscription. Contains
-    /// device data and actions data logs.
-    ///
-    /// Device data is replicated while actions data is not.
-    /// Also has waiters used to wake connections/replicator tracker
-    /// which are caught up with all the data on 'Filter' and waiting
-    /// for new data
-    pub native: Slab<Data<PublishData>>,
+    native: Slab<Data<PublishData>>,
     /// Map of subscription filter name to filter index
     filter_indexes: HashMap<Filter, FilterIdx>,
-    retained_publishes: HashMap<Topic, PublishData>,
+    retained_publishes: HashMap<Topic, Arc<PublishData>>,
     /// List of filters associated with a topic
     publish_filters: HashMap<Topic, Vec<FilterIdx>>,
 }
 
 impl DataLog {
     pub fn new(config: RouterConfig) -> io::Result<DataLog> {
+        rumqttd_store::validate_limits(config.max_segment_size, config.max_segment_count)?;
+        if let Some(overrides) = &config.custom_segment {
+            for (filter, limits) in overrides {
+                rumqttd_store::validate_limits(limits.max_segment_size, limits.max_segment_count)
+                    .map_err(|e| io::Error::new(e.kind(), format!("custom_segment[{filter}]: {e}")))?;
+            }
+        }
         let mut native = Slab::new();
         let mut filter_indexes = HashMap::new();
         let retained_publishes = HashMap::new();
         let publish_filters = HashMap::new();
 
-        if let Some(warmup_filters) = config.initialized_filters.clone() {
+        if let Some(warmup_filters) = &config.initialized_filters {
             for filter in warmup_filters {
-                let data = Data::new(&filter, &config);
+                let data = Data::new(filter, &config);
 
                 // Add commitlog to datalog and add datalog index to filter to
                 // datalog index map
                 let idx = native.insert(data);
-                filter_indexes.insert(filter, idx);
+                filter_indexes.insert(filter.clone(), idx);
             }
         }
 
@@ -99,47 +128,74 @@ impl DataLog {
             .map(|data| &data.waiters)
     }
 
-    pub fn remove_waiters_for_id(
-        &mut self,
-        id: ConnectionId,
-        filter: &Filter,
-    ) -> Option<DataRequest> {
-        let data = self
-            .native
-            .get_mut(*self.filter_indexes.get(filter)?)
-            .unwrap();
-        let waiters = data.waiters.get_mut();
-
-        waiters
-            .iter()
-            .position(|&(conn_id, _)| conn_id == id)
-            .and_then(|index| {
-                waiters
-                    .swap_remove_back(index)
-                    .map(|(_, data_req)| data_req)
-            })
+    pub fn remove_waiter(&mut self, id: ConnectionId, topic_filter: &str, filter: &str) {
+        // Shared and ordinary subscriptions can park on the same log.
+        if let Some(&index) = self.filter_indexes.get(topic_filter) {
+            self.native[index]
+                .waiters
+                .get_mut()
+                .retain(|(owner, request)| *owner != id || request.filter != filter);
+        }
     }
 
-    // TODO: Currently returning a Option<Vec> instead of Option<&Vec> due to Rust borrow checker
-    // limitation
-    pub fn matches(&mut self, topic: &str) -> Option<Vec<usize>> {
-        match &self.publish_filters.get(topic) {
-            Some(v) => Some(v.to_vec()),
+    /// Retain and distribute ordinary PUBLISH and Will messages identically.
+    pub fn append_publication(
+        &mut self,
+        mut data: PublishData,
+        notifications: &mut VecDeque<(ConnectionId, DataRequest)>,
+    ) -> Result<Offset, std::str::Utf8Error> {
+        let topic = std::str::from_utf8(&data.publish.topic)?;
+        let expired = data.expiry.expired(Instant::now());
+        if data.publish.retain {
+            if expired || data.publish.payload.is_empty() {
+                self.retained_publishes.remove(topic);
+            } else {
+                self.retained_publishes
+                    .insert(topic.to_owned(), Arc::new(data.clone()));
+            }
+            data.publish.retain = false;
+        }
+
+        if expired {
+            return Ok((0, 0));
+        }
+
+        let filters = match self.publish_filters.get(topic) {
+            Some(filters) => filters,
             None => {
-                let v: Vec<usize> = self
+                let filters: Vec<_> = self
                     .filter_indexes
                     .iter()
                     .filter(|(filter, _)| matches(topic, filter))
-                    .map(|(_, filter_idx)| *filter_idx)
+                    .map(|(_, &idx)| idx)
                     .collect();
-
-                if !v.is_empty() {
-                    self.publish_filters.insert(topic.to_owned(), v.clone());
+                // Unmatched topics have no readers. Avoid caching unbounded misses.
+                if filters.is_empty() {
+                    return Ok((0, 0));
                 }
-
-                Some(v)
+                self.publish_filters
+                    .entry(topic.to_owned())
+                    .or_insert(filters)
             }
+        };
+
+        // Only additional recipients need a copy of the publication.
+        let (&last, others) = filters
+            .split_last()
+            .expect("only nonempty matches are cached");
+        let pkid = data.publish.pkid;
+        let mut append = |idx: FilterIdx, item| {
+            let (offset, filter) = self.native[idx].append(item, notifications);
+            debug!(
+                pkid,
+                "Appended to commitlog: {}[{}, {})", filter, offset.0, offset.1
+            );
+            offset
+        };
+        for &idx in others {
+            append(idx, data.clone());
         }
+        Ok(append(last, data))
     }
 
     pub fn next_native_offset(&mut self, filter: &str) -> (FilterIdx, Offset) {
@@ -175,57 +231,23 @@ impl DataLog {
         filter_idx: FilterIdx,
         offset: Offset,
         len: u64,
-    ) -> io::Result<(Position, Vec<(PubWithProp, Offset)>)> {
-        // unwrap to get index of `self.native` is fine here, because when a new subscribe packet
-        // arrives in `Router::handle_device_payload`, it first calls the function
-        // `next_native_offset` which creates a new commitlog if one doesn't exist. So any new
-        // reads will definitely happen on a valid filter.
-        let data = self.native.get(filter_idx).unwrap();
-        let mut o = Vec::new();
-        // TODO: `readv` is infallible but its current return type does not
-        // reflect that. Consequently, this method is also infallible.
-        // Encoding this information is important so that calling function
-        // has more information on how this method behaves.
-        let next = data.log.readv(offset, len, &mut o)?;
-
-        let now = Instant::now();
-        o.retain_mut(|(pubdata, _)| {
-            // Keep data if no properties exists, which implies no message expiry!
-            let Some(properties) = pubdata.properties.as_mut() else {
-                return true;
-            };
-
-            // Keep data if there is no message_expiry_interval
-            let Some(message_expiry_interval) = properties.message_expiry_interval.as_mut() else {
-                return true;
-            };
-
-            let time_spent = (now - pubdata.timestamp).as_secs() as u32;
-
-            let is_valid = time_spent < *message_expiry_interval;
-
-            // ignore expired messages
-            if is_valid {
-                // set message_expiry_interval to (original value - time spent waiting in server)
-                // ref: https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901112
-                *message_expiry_interval -= time_spent;
-            }
-
-            is_valid
-        });
-
-        // no need to include timestamp when returning
-        let o = o
-            .into_iter()
-            .map(|(pubdata, offset)| ((pubdata.publish, pubdata.properties), offset))
-            .collect();
-
-        Ok((next, o))
+        now: Instant,
+    ) -> io::Result<(Position, Vec<(PublishData, Offset)>)> {
+        let mut records = Vec::new();
+        let position = self.native[filter_idx]
+            .log
+            .readv(offset, len, &mut records)?;
+        // Position includes skipped records, even if the entire batch expired.
+        records.retain(|(record, _)| !record.expiry.expired(now));
+        Ok((position, records))
     }
 
     pub fn shadow(&mut self, filter: &str) -> Option<PubWithProp> {
         let data = self.native.get_mut(*self.filter_indexes.get(filter)?)?;
-        data.log.last().map(|p| (p.publish, p.properties))
+        data.log
+            .last()
+            .filter(|p| !p.expiry.expired(Instant::now()))
+            .map(|p| (p.publish, p.properties))
     }
 
     /// This method is called when the subscriber has caught up with the commit log. In which case,
@@ -253,55 +275,15 @@ impl DataLog {
         inflight
     }
 
-    pub fn insert_to_retained_publishes(
-        &mut self,
-        publish: Publish,
-        publish_properties: Option<PublishProperties>,
-        topic: Topic,
-    ) {
-        let pub_with_props = (publish, publish_properties);
-        self.retained_publishes.insert(topic, pub_with_props.into());
-    }
-
-    pub fn remove_from_retained_publishes(&mut self, topic: Topic) {
-        self.retained_publishes.remove(&topic);
-    }
-
-    pub fn read_retained_messages(&mut self, filter: &str) -> Vec<PubWithProp> {
-        trace!(info = "reading retain msg", filter = &filter);
-        let now = Instant::now();
-
-        // discard expired retained messages
-        self.retained_publishes.retain(|_, pubdata| {
-            // Keep data if no properties exists, which implies no message expiry!
-            let Some(properties) = pubdata.properties.as_mut() else {
-                return true;
-            };
-
-            // Keep data if there is no message_expiry_interval
-            let Some(message_expiry_interval) = properties.message_expiry_interval.as_mut() else {
-                return true;
-            };
-
-            let time_spent = (now - pubdata.timestamp).as_secs() as u32;
-
-            let is_valid = time_spent < *message_expiry_interval;
-
-            // ignore expired messages
-            if is_valid {
-                // set message_expiry_interval to (original value - time spent waiting in server)
-                // ref: https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901112
-                *message_expiry_interval -= time_spent;
-            }
-
-            is_valid
-        });
-
-        // no need to include timestamp when returning
+    /// Snapshot matches at subscription time. A slow connection can drain
+    /// these across several send windows without copying every payload.
+    pub fn read_retained_messages(&mut self, filter: &str, now: Instant) -> Vec<Arc<PublishData>> {
+        self.retained_publishes
+            .retain(|_, data| !data.expiry.expired(now));
         self.retained_publishes
             .iter()
             .filter(|(topic, _)| matches(topic, filter))
-            .map(|(_, p)| (p.publish.clone(), p.properties.clone()))
+            .map(|(_, data)| Arc::clone(data))
             .collect()
     }
 }
@@ -332,8 +314,8 @@ where
             }
         }
 
-        // max_segment_size: usize, max_mem_segments: usize
-        let log = CommitLog::new(max_segment_size, max_mem_segments).unwrap();
+        let log = CommitLog::new(max_segment_size, max_mem_segments)
+            .expect("DataLog validates all segment limits at construction");
 
         let waiters = Waiters::with_capacity(10);
         let metrics = SubscriptionMeter::default();
@@ -371,7 +353,7 @@ pub struct AckLog {
     // Committed acks per connection. First pkid, last pkid, data
     committed: VecDeque<Ack>,
     // Recorded qos 2 publishes
-    recorded: VecDeque<(Publish, Option<PublishProperties>)>,
+    pub(super) recorded: PendingQos2,
 }
 
 impl AckLog {
@@ -379,7 +361,7 @@ impl AckLog {
     pub fn new() -> AckLog {
         AckLog {
             committed: VecDeque::with_capacity(100),
-            recorded: VecDeque::with_capacity(100),
+            recorded: HashMap::new(),
         }
     }
 
@@ -399,9 +381,11 @@ impl AckLog {
     }
 
     pub fn pubrec(&mut self, publish: Publish, props: Option<PublishProperties>, ack: PubRec) {
-        let ack = Ack::PubRec(ack);
-        self.recorded.push_back((publish, props));
-        self.committed.push_back(ack);
+        // A retransmitted PUBLISH needs another PUBREC, but only one delivery.
+        self.recorded
+            .entry(ack.pkid)
+            .or_insert_with(|| (publish, props).into());
+        self.committed.push_back(Ack::PubRec(ack));
     }
 
     pub fn pubrel(&mut self, ack: PubRel) {
@@ -409,10 +393,17 @@ impl AckLog {
         self.committed.push_back(ack);
     }
 
-    pub fn pubcomp(&mut self, ack: PubComp) -> Option<(Publish, Option<PublishProperties>)> {
-        let ack = Ack::PubComp(ack);
-        self.committed.push_back(ack);
-        self.recorded.pop_front()
+    pub fn pubcomp(&mut self, pkid: u16) -> Option<PublishData> {
+        use crate::protocol::PubCompReason;
+        let publication = self.recorded.remove(&pkid);
+        let reason = if publication.is_some() {
+            PubCompReason::Success
+        } else {
+            PubCompReason::PacketIdentifierNotFound
+        };
+        self.committed
+            .push_back(Ack::PubComp(PubComp { pkid, reason }));
+        publication
     }
 
     pub fn pingresp(&mut self, ack: PingResp) {
@@ -432,9 +423,51 @@ impl AckLog {
 
 #[cfg(test)]
 mod test {
-    use super::DataLog;
+    use super::{DataLog, MessageExpiry, Publish, PublishData, PublishProperties};
     use crate::RouterConfig;
     use crate::router::shared_subs::Strategy;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn retained_reads_reduce_only_the_outgoing_interval() {
+        let mut log = DataLog::new(RouterConfig {
+            max_segment_size: 1024,
+            max_segment_count: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let start = Instant::now();
+        let properties = Some(PublishProperties {
+            message_expiry_interval: Some(10),
+            ..Default::default()
+        });
+        let data = PublishData {
+            expiry: MessageExpiry::new(properties.as_ref(), start),
+            publish: Publish::new("topic/a", "value", true),
+            properties,
+        };
+        log.append_publication(data, &mut Default::default())
+            .unwrap();
+        for (millis, expected) in [(2000, 8), (2500, 8), (5000, 5), (9900, 1)] {
+            let now = start + Duration::from_millis(millis);
+            let retained = log.read_retained_messages("topic/+", now).pop().unwrap();
+            let mut copy = retained.properties.clone();
+            retained.expiry.apply(&mut copy, now);
+            assert_eq!(copy.unwrap().message_expiry_interval, Some(expected));
+            assert_eq!(
+                retained
+                    .properties
+                    .as_ref()
+                    .unwrap()
+                    .message_expiry_interval,
+                Some(10)
+            );
+        }
+        assert!(
+            log.read_retained_messages("topic/+", start + Duration::from_secs(10))
+                .is_empty()
+        );
+    }
 
     #[test]
     fn publish_filters_updating_correctly_on_new_topic_subscription() {
@@ -449,7 +482,11 @@ mod test {
         };
         let mut data = DataLog::new(config).unwrap();
         data.next_native_offset("topic/a");
-        data.matches("topic/a");
+        data.append_publication(
+            (Publish::new("topic/a", "payload", false), None).into(),
+            &mut Default::default(),
+        )
+        .unwrap();
 
         data.next_native_offset("topic/+");
 
@@ -470,7 +507,11 @@ mod test {
         let mut data = DataLog::new(config).unwrap();
         data.next_native_offset("+/+");
 
-        data.matches("topic/a");
+        data.append_publication(
+            (Publish::new("topic/a", "payload", false), None).into(),
+            &mut Default::default(),
+        )
+        .unwrap();
 
         assert_eq!(data.publish_filters.get("topic/a").unwrap().len(), 1);
     }

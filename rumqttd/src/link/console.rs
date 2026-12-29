@@ -1,11 +1,9 @@
-use crate::link::local::LinkRx;
-use crate::local::LinkBuilder;
 use crate::router::{Event, Print};
 use crate::{ConnectionId, ConsoleSettings};
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::{Json, http::StatusCode};
 use axum::{Router, routing::get};
 use flume::Sender;
 use std::sync::Arc;
@@ -15,35 +13,31 @@ use tracing::info;
 #[derive(Debug)]
 pub struct ConsoleLink {
     config: ConsoleSettings,
-    connection_id: ConnectionId,
     router_tx: Sender<(ConnectionId, Event)>,
-    _link_rx: LinkRx,
 }
 
 impl ConsoleLink {
-    /// Requires the corresponding Router to be running to complete
-    pub fn new(config: ConsoleSettings, router_tx: Sender<(ConnectionId, Event)>) -> ConsoleLink {
-        let tx = router_tx.clone();
-        let (link_tx, link_rx, _ack) = LinkBuilder::new("console", tx)
-            .dynamic_filters(true)
-            .build()
-            .unwrap();
-        let connection_id = link_tx.connection_id;
-        ConsoleLink {
-            config,
-            router_tx,
-            _link_rx: link_rx,
-            connection_id,
+    pub fn new(config: ConsoleSettings, router_tx: Sender<(ConnectionId, Event)>) -> Self {
+        Self { config, router_tx }
+    }
+
+    // Status requests are router-wide and require no MQTT connection.
+    async fn request(&self, status: Print) -> (StatusCode, &'static str) {
+        match self
+            .router_tx
+            .send_async((0, Event::PrintStatus(status)))
+            .await
+        {
+            Ok(()) => (StatusCode::OK, "OK"),
+            Err(_) => (StatusCode::NOT_FOUND, ""),
         }
     }
 }
 
-#[tracing::instrument]
-pub async fn start(console: Arc<ConsoleLink>) {
-    let listener = TcpListener::bind(console.config.listen.clone())
-        .await
-        .unwrap();
-
+pub fn prepare(
+    console: Arc<ConsoleLink>,
+    listener: TcpListener,
+) -> impl Future<Output = std::io::Result<()>> {
     let app = Router::new()
         .route("/", get(root))
         .route("/config", get(config))
@@ -56,7 +50,7 @@ pub async fn start(console: Arc<ConsoleLink>) {
         .route("/logs", post(logs))
         .with_state(console);
 
-    axum::serve(listener, app).await.unwrap();
+    async move { axum::serve(listener, app).await }
 }
 
 async fn root(State(console): State<Arc<ConsoleLink>>) -> impl IntoResponse {
@@ -64,46 +58,22 @@ async fn root(State(console): State<Arc<ConsoleLink>>) -> impl IntoResponse {
 }
 
 async fn config(State(console): State<Arc<ConsoleLink>>) -> impl IntoResponse {
-    let event = Event::PrintStatus(Print::Config);
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::Config).await
 }
 
 async fn router(State(console): State<Arc<ConsoleLink>>) -> impl IntoResponse {
-    let event = Event::PrintStatus(Print::Router);
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::Router).await
 }
 
 async fn device_with_id(
     Path(device_id): Path<String>,
     State(console): State<Arc<ConsoleLink>>,
 ) -> impl IntoResponse {
-    let event = Event::PrintStatus(Print::Connection(device_id));
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::Connection(device_id)).await
 }
 
 async fn subscriptions(State(console): State<Arc<ConsoleLink>>) -> impl IntoResponse {
-    let event = Event::PrintStatus(Print::Subscriptions);
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::Subscriptions).await
 }
 
 async fn subscriptions_with_filter(
@@ -111,13 +81,7 @@ async fn subscriptions_with_filter(
     State(console): State<Arc<ConsoleLink>>,
 ) -> impl IntoResponse {
     let filter = filter.replace('.', "/");
-    let event = Event::PrintStatus(Print::Subscription(filter));
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::Subscription(filter)).await
 }
 
 async fn waiters_with_filter(
@@ -125,23 +89,11 @@ async fn waiters_with_filter(
     State(console): State<Arc<ConsoleLink>>,
 ) -> impl IntoResponse {
     let filter = filter.replace('.', "/");
-    let event = Event::PrintStatus(Print::Waiters(filter));
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::Waiters(filter)).await
 }
 
 async fn readyqueue(State(console): State<Arc<ConsoleLink>>) -> impl IntoResponse {
-    let event = Event::PrintStatus(Print::ReadyQueue);
-    let message = (console.connection_id, event);
-    if console.router_tx.send(message).is_err() {
-        return Response::builder().status(404).body("".to_owned()).unwrap();
-    }
-
-    Response::new("OK".to_owned())
+    console.request(Print::ReadyQueue).await
 }
 
 async fn logs(State(console): State<Arc<ConsoleLink>>, data: String) -> impl IntoResponse {

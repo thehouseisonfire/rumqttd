@@ -17,8 +17,10 @@ pub struct Connection {
     pub tenant_prefix: Option<String>,
     /// Dynamically create subscription filters incase they didn't exist during a publish
     pub dynamic_filters: bool,
-    /// Clean session
+    /// Discard any previous session at CONNECT.
     pub clean: bool,
+    /// Seconds to keep state after disconnect. u32::MAX means indefinitely.
+    pub(crate) session_expiry_interval: u32,
     /// Subscriptions
     pub subscriptions: HashSet<Filter>,
     /// Last will of this connection
@@ -59,6 +61,7 @@ impl Connection {
             tenant_prefix,
             dynamic_filters,
             clean,
+            session_expiry_interval: if clean { 0 } else { u32::MAX },
             subscriptions: HashSet::default(),
             last_will: None,
             last_will_properties: None,
