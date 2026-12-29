@@ -11,11 +11,10 @@ you can use it as a library in your code and extend functionality
 You can directly run the broker by running the binary with a config file with:
 
 ```
-cargo run --release -- -c rumqttd.toml
-
+cargo run --release -p rumqttd -- -c rumqttd/rumqttd.toml
 ```
 
-Example config file is provided on the root of the repo.
+Run this command from the repository root. The [example configuration](rumqttd.toml) is in this crate's directory.
 
 
 #### Building the docker image
@@ -43,7 +42,7 @@ provision server --ca ca.cert.pem --cakey ca.key.pem --domain localhost // gener
 provision client --ca ca.cert.pem --cakey ca.key.pem --device 1 --tenant a // generates 1.cert.pem and 1.key.pem
 ```
 
-Update config files for rumqttd and rumqttc with the generated certificates:
+Configure the broker listener with the generated certificates.
 ```toml
 [v4.2.tls]
     certpath = "path/to/localhost.cert.pem"

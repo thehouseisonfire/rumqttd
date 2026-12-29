@@ -1,3 +1,4 @@
-<head>
-  <link rel="import" href="results/benchmarks.html">
-</head>
+# Broker benchmark tools
+
+[`simplerouter`](simplerouter/) is a standalone comparison router. The original
+[`routernxn`](router/routernxn.rs) router workload is an inactive prototype.

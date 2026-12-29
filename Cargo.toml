@@ -1,10 +1,10 @@
 [workspace]
 members = [
-  "rumqttc",
   "rumqttd",
   "benchmarks",
   "benchmarks/simplerouter",
 ]
+default-members = ["rumqttd"]
 resolver = "2"
 
 [workspace.package]

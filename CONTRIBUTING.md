@@ -32,5 +32,5 @@ Before you start, please make yourself familiar with the architecture of rumqtt 
 
 [convention]: https://www.conventionalcommits.org/en/v1.0.0/
 [license]: LICENSE
-[design]: docs/design.md
+[design]: rumqttd/architecture.md
 [coc]: docs/CoC.md
