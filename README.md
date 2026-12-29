@@ -1,7 +1,7 @@
 # rumqttd-next
 
-`rumqttd-next` is a standalone continuation of `rumqttd`, an embeddable MQTT broker
-written in Rust. The Cargo package is `rumqttd-next`. The library and
+`rumqttd-next` is a standalone fork of [Bytebeam’s rumqttd](https://github.com/bytebeamio/rumqtt/tree/main/rumqttd),
+an embeddable MQTT broker written in Rust. The Cargo package is `rumqttd-next`. The library and
 executable are named `rumqttd`. Builds require Rust 1.89 or newer.
 
 ## Run from source
