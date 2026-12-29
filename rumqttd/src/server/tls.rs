@@ -9,13 +9,14 @@ use {
 
 use crate::TlsConfig;
 #[cfg(feature = "verify-client-cert")]
-use tokio_rustls::rustls::{server::WebPkiClientVerifier, RootCertStore};
+use tokio_rustls::rustls::{RootCertStore, server::WebPkiClientVerifier};
 #[cfg(feature = "use-rustls")]
 use {
-    rustls_pemfile::Item,
-    std::{io::BufReader, sync::Arc},
-    tokio_rustls::rustls::{pki_types::PrivateKeyDer, Error as RustlsError, ServerConfig},
-    tracing::error,
+    std::sync::Arc,
+    tokio_rustls::rustls::{
+        Error as RustlsError, ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
 };
 
 use crate::link::network::N;
@@ -183,8 +184,7 @@ impl TLSAcceptor {
         key_path: &String,
     ) -> Result<TLSAcceptor, Error> {
         #[cfg(feature = "verify-client-cert")]
-        let Some(ca_path) = ca_path
-        else {
+        let Some(ca_path) = ca_path else {
             return Err(Error::CaFileNotFound(
                 "capath must be specified in config when verify-client-cert is enabled."
                     .to_string(),
@@ -193,34 +193,39 @@ impl TLSAcceptor {
 
         #[cfg(not(feature = "verify-client-cert"))]
         if ca_path.is_some() {
-            tracing::warn!("verify-client-cert feature is disabled, CA cert will be ignored and no client authentication is done.");
+            tracing::warn!(
+                "verify-client-cert feature is disabled, CA cert will be ignored and no client authentication is done."
+            );
         }
 
         let (certs, key) = {
             // Get certificates
             let cert_file = File::open(cert_path);
             let cert_file = cert_file.map_err(|_| Error::ServerCertNotFound(cert_path.clone()))?;
-            let certs = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+            let certs = CertificateDer::pem_reader_iter(cert_file)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| Error::InvalidServerCert(cert_path.to_string()))?;
 
             // Get private key
-            let key = first_private_key_in_pemfile(key_path)?;
+            let key_file =
+                File::open(key_path).map_err(|_| Error::ServerKeyNotFound(key_path.clone()))?;
+            let key = PrivateKeyDer::from_pem_reader(key_file)
+                .map_err(|_| Error::InvalidServerKey(key_path.clone()))?;
 
             (certs, key)
         };
 
-        let builder = ServerConfig::builder();
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?;
 
         // client authentication with a CA. CA isn't required otherwise
         #[cfg(feature = "verify-client-cert")]
         let builder = {
             let ca_file = File::open(ca_path);
             let ca_file = ca_file.map_err(|_| Error::CaFileNotFound(ca_path.clone()))?;
-            let ca_file = &mut BufReader::new(ca_file);
-            let ca_cert = rustls_pemfile::certs(ca_file)
-                .next()
-                .ok_or_else(|| Error::InvalidCACert(ca_path.to_string()))??;
+            let ca_cert = CertificateDer::from_pem_reader(ca_file)
+                .map_err(|_| Error::InvalidCACert(ca_path.clone()))?;
 
             let mut store = RootCertStore::empty();
             store
@@ -230,7 +235,7 @@ impl TLSAcceptor {
             // This will only return an error if no trust anchors are provided or invalid CRLs are
             // provided. We always provide a trust anchor, and don't provide any CRLs, so it is safe
             // to unwrap.
-            let verifier = WebPkiClientVerifier::builder(Arc::new(store))
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider)
                 .build()
                 .unwrap();
             builder.with_client_cert_verifier(verifier)
@@ -243,40 +248,5 @@ impl TLSAcceptor {
 
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         Ok(TLSAcceptor::Rustls { acceptor })
-    }
-}
-
-#[cfg(feature = "use-rustls")]
-/// Get the first private key in a PEM file
-fn first_private_key_in_pemfile(key_path: &String) -> Result<PrivateKeyDer<'static>, Error> {
-    // Get private key
-    let key_file = File::open(key_path);
-    let key_file = key_file.map_err(|_| Error::ServerKeyNotFound(key_path.clone()))?;
-
-    let rd = &mut BufReader::new(key_file);
-
-    // keep reading Items one by one to find a Key, return error if none found.
-    loop {
-        let item = rustls_pemfile::read_one(rd).map_err(|err| {
-            error!("Error reading key file: {:?}", err);
-            Error::InvalidServerKey(key_path.clone())
-        })?;
-
-        match item {
-            Some(Item::Sec1Key(key)) => {
-                return Ok(key.into());
-            }
-            Some(Item::Pkcs1Key(key)) => {
-                return Ok(key.into());
-            }
-            Some(Item::Pkcs8Key(key)) => {
-                return Ok(key.into());
-            }
-            None => {
-                error!("No private key found in {:?}", key_path);
-                return Err(Error::InvalidServerKey(key_path.clone()));
-            }
-            _ => {}
-        }
     }
 }

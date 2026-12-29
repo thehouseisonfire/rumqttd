@@ -2,7 +2,9 @@ use rumqttd::{Broker, Config, Notification};
 use std::{thread, time::Duration};
 
 fn main() {
-    pretty_env_logger::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
 
     // As examples are compiled as seperate binary so this config is current path dependent. Run it
     // from root of this crate

@@ -35,8 +35,7 @@ impl Scheduler {
         let id = self.readyqueue.pop_front()?;
         let tracker = self.trackers.get_mut(id)?;
 
-        // drain will clear all DataRequest but will keep the allocated memory of our VecDeque.
-        let data_requests = tracker.data_requests.drain(..).collect();
+        let data_requests = std::mem::take(&mut tracker.data_requests);
 
         // Implicitly reschedule the connection. Router will take care of explicitly pausing if
         // required (it has the state necessary to determine if pausing is required)
@@ -56,7 +55,11 @@ impl Scheduler {
 
     pub fn trackv(&mut self, id: ConnectionId, requests: VecDeque<DataRequest>) {
         let tracker = self.trackers.get_mut(id).unwrap();
-        tracker.data_requests.extend(requests);
+        if tracker.data_requests.is_empty() {
+            tracker.data_requests = requests;
+        } else {
+            tracker.data_requests.extend(requests);
+        }
     }
 
     pub fn reschedule(&mut self, id: ConnectionId, reason: ScheduleReason) {
@@ -73,9 +76,7 @@ impl Scheduler {
 
         trace!(
             tracker_id = tracker.id,
-            "pause {:?} -> {:?}",
-            tracker.status,
-            reason
+            "pause {:?} -> {:?}", tracker.status, reason
         );
         tracker.pause(reason);
     }
@@ -201,6 +202,7 @@ impl Tracker {
 // Methods to check duplicates in trackers and schedulers
 impl Scheduler {
     // Return a `Some` if duplicate were found, otherwise `None`
+    #[cfg(debug_assertions)]
     pub fn check_readyqueue_duplicates(&self) -> Option<&VecDeque<ConnectionId>> {
         let readyqueue = &self.readyqueue;
         // In _worst_ case where all elements are unique, the size of uniq will be same as len of readyqueue
@@ -208,11 +210,7 @@ impl Scheduler {
 
         let all_uniq = readyqueue.iter().all(|x| uniq.insert(x));
 
-        if !all_uniq {
-            Some(readyqueue)
-        } else {
-            None
-        }
+        if !all_uniq { Some(readyqueue) } else { None }
     }
 
     // Return a `Some` if duplicate were found, otherwise `None`

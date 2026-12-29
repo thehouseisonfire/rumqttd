@@ -1,8 +1,11 @@
-use crate::Offset;
+#![doc = include_str!("../README.md")]
+
+pub type Offset = (u64, u64);
+pub type Cursor = Offset;
+
 use std::{collections::VecDeque, io};
 
 mod segment;
-pub mod utils;
 
 use segment::{Segment, SegmentPosition};
 use tracing::warn;
@@ -14,7 +17,20 @@ pub enum Position {
 }
 
 pub trait Storage {
+    /// Estimated record size in bytes. The log charges at least one byte per entry.
     fn size(&self) -> usize;
+}
+
+impl Storage for bytes::Bytes {
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Storage for Vec<u8> {
+    fn size(&self) -> usize {
+        self.len()
+    }
 }
 
 /// There are 2 limits which are enforced:
@@ -36,12 +52,6 @@ pub trait Storage {
 /// - The total size in bytes for each segment in memory should not increase beyond the
 ///   max_segment_size by more than the overflowing bytes of the last packet.
 ///
-/// ### Seperation of implementation
-///    - `index` & `segment` - everything directly related to files, no bounds check except when
-///      bounds exceed file's existing size.
-///    - `chunk` - abstraction to deal with index and segment combined. Basically we only need
-///      stuff from segment file, and thus we hide away the index file under this abstraction.
-///    - `segment` - abstracts away the memory segments for ease of access.
 pub struct CommitLog<T> {
     /// The index at which segments start.
     head: u64,
@@ -50,7 +60,7 @@ pub struct CommitLog<T> {
     tail: u64,
     /// Maximum size of any segment in memory in bytes.
     max_segment_size: usize,
-    /// Maximum number of segments in memory, apart from the active segment.
+    /// Number of segments retained, including the active segment.
     max_mem_segments: usize,
     /// Total size of active segment, used for enforcing the contraints.
     segments: VecDeque<Segment<T>>,
@@ -60,15 +70,13 @@ impl<T> CommitLog<T>
 where
     T: Storage + Clone,
 {
-    /// Create a new `CommitLog` with the given contraints. If `max_mem_segments` is 0, then only
-    /// the active segment is maintained.
+    /// Creates a log with at least one segment of at least 1024 bytes.
     pub fn new(max_segment_size: usize, max_mem_segments: usize) -> io::Result<Self> {
-        if max_segment_size < 1024 {
-            panic!("given max_segment_size {max_segment_size} bytes < 1KB");
-        }
-
-        if max_mem_segments < 1 {
-            panic!("at least 1 segment needs to exist in memory else what's the point of log");
+        if max_segment_size < 1024 || max_mem_segments == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected at least one segment and a segment size of at least 1024 bytes",
+            ));
         }
 
         let mut segments = VecDeque::with_capacity(max_mem_segments);
@@ -90,37 +98,17 @@ where
     }
 
     #[inline]
-    pub fn _head_and_tail(&self) -> (u64, u64) {
-        (self.head, self.tail)
-    }
-
-    #[inline]
     pub fn memory_segments_count(&self) -> usize {
         self.segments.len()
     }
 
-    /// Size of data in all the segments
-    #[allow(dead_code)]
+    /// Total bytes charged toward retention across all segments.
     pub fn size(&self) -> u64 {
         let mut size = 0;
         for segment in self.segments.iter() {
             size += segment.size();
         }
         size
-    }
-
-    /// Number of segments
-    #[allow(dead_code)]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.segments.len()
-    }
-
-    /// Number of packets
-    #[inline]
-    #[allow(dead_code)]
-    pub fn entries(&self) -> u64 {
-        self.active_segment().next_offset()
     }
 
     #[inline]
@@ -133,7 +121,7 @@ where
         self.segments.back_mut().unwrap()
     }
 
-    /// Append a new [`T`] to the active segment.
+    /// Append a new `T` to the active segment.
     #[inline]
     pub fn append(&mut self, message: T) -> (u64, u64) {
         self.apply_retention();
@@ -177,7 +165,6 @@ where
         out: &mut Vec<(T, Offset)>,
     ) -> io::Result<Position> {
         let mut cursor = start;
-        let _orig_cursor = cursor;
 
         if cursor.0 > self.tail {
             return Ok(Position::Done { start, end: start });
@@ -285,6 +272,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_limits() {
+        assert!(CommitLog::<Bytes>::new(1023, 1).is_err());
+        assert!(CommitLog::<Bytes>::new(1024, 0).is_err());
+    }
+
+    #[test]
+    fn empty_records_rotate_and_expire() {
+        fn check<T: Storage + Clone>(empty: T) {
+            let mut log = CommitLog::new(1024, 1).unwrap();
+            for _ in 0..1024 {
+                log.append(empty.clone());
+            }
+            assert_eq!(log.size(), 1024);
+            assert_eq!(log.append(empty), (1, 1025));
+            assert_eq!(log.size(), 1);
+            let mut records = Vec::new();
+            log.readv((0, 0), u64::MAX, &mut records).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].1, (1, 1024));
+        }
+
+        check(Bytes::new());
+        check(Vec::<u8>::new());
+    }
+
+    #[test]
     fn reading_at_invalid_cursor_returns_none() {
         // 1 as active only
         let log: CommitLog<Bytes> = CommitLog::new(1024, 1).unwrap();
@@ -323,13 +336,13 @@ mod tests {
         assert_eq!(log.size(), max_segment_size as u64);
         assert_eq!(log.head, 0);
         assert_eq!(log.tail, 0);
-        assert_eq!(log.len(), 1);
+        assert_eq!(log.memory_segments_count(), 1);
 
         // Append more data to trigger new segment creation
         log.append(random_payload(100, packet_size));
         assert_eq!(log.head, 0);
         assert_eq!(log.tail, 1);
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.memory_segments_count(), 2);
 
         // Fill the rest of new active segment
         for (i, v) in (101..200).enumerate() {
@@ -338,13 +351,13 @@ mod tests {
         }
         assert_eq!(log.head, 0);
         assert_eq!(log.tail, 1);
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.memory_segments_count(), 2);
 
         // Append more data to trigger new segment creation and retention policy
         log.append(random_payload(200, packet_size));
         assert_eq!(log.head, 1);
         assert_eq!(log.tail, 2);
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.memory_segments_count(), 2);
     }
 
     #[test]

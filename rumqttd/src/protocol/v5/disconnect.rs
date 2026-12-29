@@ -4,25 +4,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::*;
 
-use super::{property, PropertyType};
-
-fn len(disconnect: &Disconnect, properties: &Option<DisconnectProperties>) -> usize {
-    if disconnect.reason_code == DisconnectReasonCode::NormalDisconnection && properties.is_none() {
-        return 2; // Packet type + 0x00
-    }
-
-    let mut length = 0;
-    if let Some(properties) = &properties {
-        length += 1; // Disconnect Reason Code
-        let properties_len = properties::len(properties);
-        let properties_len_len = len_len(properties_len);
-        length += properties_len_len + properties_len;
-    } else {
-        length += 1;
-    }
-
-    length
-}
+use super::{PropertyType, property};
 
 pub fn read(
     fixed_header: FixedHeader,
@@ -55,7 +37,11 @@ pub fn read(
     let disconnect = Disconnect {
         reason_code: reason(reason_code)?,
     };
-    let properties = properties::read(&mut bytes)?;
+    let properties = if fixed_header.remaining_len == 1 {
+        None
+    } else {
+        properties::read(&mut bytes)?
+    };
 
     Ok((disconnect, properties))
 }
@@ -67,21 +53,22 @@ pub fn write(
 ) -> Result<usize, Error> {
     buffer.put_u8(0xE0);
 
-    let length = len(disconnect, properties);
-
-    if length == 2 {
+    if disconnect.reason_code == DisconnectReasonCode::NormalDisconnection && properties.is_none() {
         buffer.put_u8(0x00);
-        return Ok(length);
+        return Ok(2);
     }
 
+    // With only a reason code, the property length is implicit (MQTT 5 §3.14.2.2.1).
+    let length = 1 + properties.as_ref().map_or(0, |p| {
+        let len = properties::len(p);
+        len_len(len) + len
+    });
     let len_len = write_remaining_length(buffer, length)?;
 
     buffer.put_u8(code(disconnect.reason_code));
 
     if let Some(properties) = &properties {
         properties::write(properties, buffer)?;
-    } else {
-        write_remaining_length(buffer, 0)?;
     }
 
     Ok(1 + len_len + length)
@@ -197,106 +184,6 @@ mod properties {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
-    use bytes::BytesMut;
-
-    #[test]
-    fn disconnect1_parsing_works() {
-        let mut buffer = bytes::BytesMut::new();
-        let packet_bytes = [
-            0xE0, // Packet type
-            0x00, // Remaining length
-        ];
-        let expected = Disconnect {
-            reason_code: DisconnectReasonCode::NormalDisconnection,
-        };
-
-        buffer.extend_from_slice(&packet_bytes[..]);
-
-        let fixed_header = parse_fixed_header(buffer.iter()).unwrap();
-        let disconnect_bytes = buffer.split_to(fixed_header.frame_length()).freeze();
-        let (disconnect, properties) = read(fixed_header, disconnect_bytes).unwrap();
-
-        assert_eq!(disconnect, expected);
-    }
-
-    #[test]
-    fn disconnect1_encoding_works() {
-        let mut buffer = BytesMut::new();
-        let disconnect = Disconnect {
-            reason_code: DisconnectReasonCode::NormalDisconnection,
-        };
-        let expected = [
-            0xE0, // Packet type
-            0x00, // Remaining length
-        ];
-
-        write(&disconnect, &None, &mut buffer).unwrap();
-
-        assert_eq!(&buffer[..], &expected);
-    }
-
-    fn sample2() -> (Disconnect, Option<DisconnectProperties>) {
-        let properties = DisconnectProperties {
-            // TODO: change to 2137 xD
-            session_expiry_interval: Some(1234),
-            reason_string: Some("test".to_owned()),
-            user_properties: vec![("test".to_owned(), "test".to_owned())],
-            server_reference: Some("test".to_owned()),
-        };
-
-        (
-            Disconnect {
-                reason_code: DisconnectReasonCode::UnspecifiedError,
-            },
-            Some(properties),
-        )
-    }
-
-    fn sample_bytes2() -> Vec<u8> {
-        vec![
-            0xE0, // Packet type
-            0x22, // Remaining length
-            0x80, // Disconnect Reason Code
-            0x20, // Properties length
-            0x11, 0x00, 0x00, 0x04, 0xd2, // Session expiry interval
-            0x1F, 0x00, 0x04, 0x74, 0x65, 0x73, 0x74, // Reason string
-            0x26, 0x00, 0x04, 0x74, 0x65, 0x73, 0x74, 0x00, 0x04, 0x74, 0x65, 0x73,
-            0x74, // User properties
-            0x1C, 0x00, 0x04, 0x74, 0x65, 0x73, 0x74, // server reference
-        ]
-    }
-
-    #[test]
-    fn disconnect2_parsing_works() {
-        let mut buffer = bytes::BytesMut::new();
-        let packet_bytes = sample_bytes2();
-        let expected = sample2();
-
-        buffer.extend_from_slice(&packet_bytes[..]);
-
-        let fixed_header = parse_fixed_header(buffer.iter()).unwrap();
-        let disconnect_bytes = buffer.split_to(fixed_header.frame_length()).freeze();
-        let disconnect = read(fixed_header, disconnect_bytes).unwrap();
-
-        assert_eq!(disconnect, expected);
-    }
-
-    #[test]
-    fn disconnect2_encoding_works() {
-        let mut buffer = BytesMut::new();
-
-        let (disconnect, properties) = sample2();
-        let expected = sample_bytes2();
-
-        write(&disconnect, &properties, &mut buffer).unwrap();
-
-        assert_eq!(&buffer[..], &expected);
-    }
-}
-
 fn reason(code: u8) -> Result<DisconnectReasonCode, Error> {
     let v = match code {
         0x00 => DisconnectReasonCode::NormalDisconnection,
@@ -364,5 +251,117 @@ fn code(reason: DisconnectReasonCode) -> u8 {
         DisconnectReasonCode::MaximumConnectTime => 0xA0,
         DisconnectReasonCode::SubscriptionIdentifiersNotSupported => 0xA1,
         DisconnectReasonCode::WildcardSubscriptionsNotSupported => 0xA2,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn disconnect1_parsing_works() {
+        let mut buffer = bytes::BytesMut::new();
+        let packet_bytes = [
+            0xE0, // Packet type
+            0x00, // Remaining length
+        ];
+        let expected = Disconnect {
+            reason_code: DisconnectReasonCode::NormalDisconnection,
+        };
+
+        buffer.extend_from_slice(&packet_bytes[..]);
+
+        let fixed_header = parse_fixed_header(buffer.iter()).unwrap();
+        let disconnect_bytes = buffer.split_to(fixed_header.frame_length()).freeze();
+        let (disconnect, properties) = read(fixed_header, disconnect_bytes).unwrap();
+
+        assert_eq!(disconnect, expected);
+    }
+
+    #[test]
+    fn disconnect1_encoding_works() {
+        let mut buffer = BytesMut::new();
+        let disconnect = Disconnect {
+            reason_code: DisconnectReasonCode::NormalDisconnection,
+        };
+        let expected = [
+            0xE0, // Packet type
+            0x00, // Remaining length
+        ];
+
+        write(&disconnect, &None, &mut buffer).unwrap();
+
+        assert_eq!(&buffer[..], &expected);
+    }
+
+    #[test]
+    fn reason_only_disconnect_round_trips_without_trailing_bytes() {
+        let disconnect = Disconnect {
+            reason_code: DisconnectReasonCode::TopicAliasInvalid,
+        };
+        let mut buffer = BytesMut::new();
+        assert_eq!(write(&disconnect, &None, &mut buffer).unwrap(), 3);
+        assert_eq!(&buffer[..], &[0xe0, 1, 0x94]);
+        let header = parse_fixed_header(buffer.iter()).unwrap();
+        assert_eq!(read(header, buffer.freeze()).unwrap(), (disconnect, None));
+    }
+
+    fn sample2() -> (Disconnect, Option<DisconnectProperties>) {
+        let properties = DisconnectProperties {
+            // TODO: change to 2137 xD
+            session_expiry_interval: Some(1234),
+            reason_string: Some("test".to_owned()),
+            user_properties: vec![("test".to_owned(), "test".to_owned())],
+            server_reference: Some("test".to_owned()),
+        };
+
+        (
+            Disconnect {
+                reason_code: DisconnectReasonCode::UnspecifiedError,
+            },
+            Some(properties),
+        )
+    }
+
+    fn sample_bytes2() -> Vec<u8> {
+        vec![
+            0xE0, // Packet type
+            0x22, // Remaining length
+            0x80, // Disconnect Reason Code
+            0x20, // Properties length
+            0x11, 0x00, 0x00, 0x04, 0xd2, // Session expiry interval
+            0x1F, 0x00, 0x04, 0x74, 0x65, 0x73, 0x74, // Reason string
+            0x26, 0x00, 0x04, 0x74, 0x65, 0x73, 0x74, 0x00, 0x04, 0x74, 0x65, 0x73,
+            0x74, // User properties
+            0x1C, 0x00, 0x04, 0x74, 0x65, 0x73, 0x74, // server reference
+        ]
+    }
+
+    #[test]
+    fn disconnect2_parsing_works() {
+        let mut buffer = bytes::BytesMut::new();
+        let packet_bytes = sample_bytes2();
+        let expected = sample2();
+
+        buffer.extend_from_slice(&packet_bytes[..]);
+
+        let fixed_header = parse_fixed_header(buffer.iter()).unwrap();
+        let disconnect_bytes = buffer.split_to(fixed_header.frame_length()).freeze();
+        let disconnect = read(fixed_header, disconnect_bytes).unwrap();
+
+        assert_eq!(disconnect, expected);
+    }
+
+    #[test]
+    fn disconnect2_encoding_works() {
+        let mut buffer = BytesMut::new();
+
+        let (disconnect, properties) = sample2();
+        let expected = sample_bytes2();
+
+        write(&disconnect, &properties, &mut buffer).unwrap();
+
+        assert_eq!(&buffer[..], &expected);
     }
 }

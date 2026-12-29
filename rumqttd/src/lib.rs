@@ -8,21 +8,20 @@ use std::{collections::HashMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::{
+    Registry,
     filter::EnvFilter,
     fmt::{
-        format::{Format, Pretty},
         Layer,
+        format::{Format, Pretty},
     },
     layer::Layered,
     reload::Handle,
-    Registry,
 };
 
 pub use link::alerts;
 pub use link::local;
 pub use link::meters;
 pub use router::{Alert, Forward, IncomingMeter, Meter, Notification, OutgoingMeter, Router};
-use segments::Storage;
 pub use server::{Broker, LinkType, Server};
 
 pub use self::router::shared_subs::Strategy;
@@ -30,7 +29,6 @@ pub use self::router::shared_subs::Strategy;
 mod link;
 pub mod protocol;
 mod router;
-mod segments;
 mod server;
 
 pub type ConnectionId = usize;
@@ -39,8 +37,7 @@ pub type NodeId = usize;
 pub type Topic = String;
 pub type Filter = String;
 pub type TopicId = usize;
-pub type Offset = (u64, u64);
-pub type Cursor = (u64, u64);
+pub use rumqttd_store::{Cursor, Offset};
 
 pub type ClientId = String;
 pub type AuthUser = String;

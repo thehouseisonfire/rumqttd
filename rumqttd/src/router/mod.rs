@@ -1,18 +1,15 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    fmt,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    ConnectionId, Filter, RouterId, Topic,
     protocol::{
         ConnAck, ConnAckProperties, Disconnect, DisconnectProperties, Packet, PingResp, PubAck,
         PubAckProperties, PubComp, PubCompProperties, PubRec, PubRecProperties, PubRel,
         PubRelProperties, Publish, PublishProperties, SubAck, SubAckProperties, UnsubAck,
     },
-    ConnectionId, Filter, RouterId, Topic,
 };
 
 mod alertlog;
@@ -36,15 +33,16 @@ pub const MAX_CHANNEL_CAPACITY: usize = 200;
 pub(crate) type FilterIdx = usize;
 
 #[derive(Debug)]
-// TODO: Fix this
-#[allow(clippy::large_enum_variant)]
+pub struct Registration {
+    pub connection: Connection,
+    pub incoming: iobufs::Incoming,
+    pub outgoing: iobufs::Outgoing,
+}
+
+#[derive(Debug)]
 pub enum Event {
-    /// Client id and connection handle
-    Connect {
-        connection: connection::Connection,
-        incoming: iobufs::Incoming,
-        outgoing: iobufs::Outgoing,
-    },
+    // Allocate once per connection so frequent wakeups stay small.
+    Connect(Box<Registration>),
     /// New meter link
     NewMeter(flume::Sender<Vec<Meter>>),
     /// New alert link
@@ -102,7 +100,10 @@ impl From<Notification> for MaybePacket {
             Notification::Unschedule => return None,
             Notification::Disconnect(disconnect, props) => Packet::Disconnect(disconnect, props),
             v => {
-                tracing::error!("Unexpected notification here, it cannot be converted into Packet, Notification: {:?}", v);
+                tracing::error!(
+                    "Unexpected notification here, it cannot be converted into Packet, Notification: {:?}",
+                    v
+                );
                 return None;
             }
         };
@@ -197,65 +198,6 @@ pub struct DataRequest {
     pub(crate) forward_retained: bool,
     pub(crate) group: Option<String>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcksRequest;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Request {
-    Data(DataRequest),
-    Ack(AcksRequest),
-}
-
-/// A single message from connection to router
-pub struct Message {
-    /// Log to sweep
-    pub topic: String,
-    /// Qos of the topic
-    pub _qos: u8,
-    /// Reply data chain
-    pub payload: Bytes,
-}
-
-impl fmt::Debug for Message {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Topic = {:?}, Payload size = {}",
-            self.topic,
-            self.payload.len()
-        )
-    }
-}
-
-/// A batch of messages from connection to router
-pub struct Data {
-    /// (segment, offset) tuples per replica (1 native and 2 replicas)
-    pub offset: (u64, u64),
-    /// Payload size
-    pub size: usize,
-    /// Reply data chain
-    pub payload: Vec<Publish>,
-}
-
-impl fmt::Debug for Data {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Cursors = {:?}, Payload size = {}, Payload count = {}",
-            self.offset,
-            self.size,
-            self.payload.len()
-        )
-    }
-}
-
-// #[derive(Debug, Clone)]
-// pub struct Disconnection {
-//     pub id: String,
-//     pub execute_will: bool,
-//     pub pending: Vec<Notification>,
-// }
 
 #[derive(Debug, Clone)]
 pub struct ShadowRequest {

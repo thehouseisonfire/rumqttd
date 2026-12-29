@@ -2,7 +2,7 @@
 name = "simplerouter"
 version = "0.1.0"
 publish = false
-rust-version = "1.64.0"
+rust-version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -11,6 +11,6 @@ authors.workspace = true
 [dependencies]
 bytes = "1"
 log = "0.4"
-pretty_env_logger = "0.5"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "1"
 tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "io-util", "macros"] }

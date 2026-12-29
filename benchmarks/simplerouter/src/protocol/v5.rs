@@ -468,7 +468,7 @@ pub(crate) mod connack {
 
         let mut len = 1  // session present
                         + 1; // code
-        if let Some(ref properties) = properties {
+        if let Some(properties) = &properties {
             let properties_len = properties.len();
             let properties_len_len = len_len(properties_len);
             len += properties_len_len + properties_len;

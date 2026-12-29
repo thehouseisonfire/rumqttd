@@ -1,7 +1,7 @@
 use crate::link::alerts::{self};
 use crate::link::console::ConsoleLink;
-use crate::link::network::{self, Network, N};
-use crate::link::remote::{self, mqtt_connect, RemoteLink};
+use crate::link::network::{self, N, Network};
+use crate::link::remote::{self, RemoteLink, mqtt_connect};
 use crate::link::{bridge, timer};
 use crate::local::LinkBuilder;
 use crate::protocol::v4::V4;
@@ -9,12 +9,12 @@ use crate::protocol::v5::V5;
 use crate::protocol::{Packet, Protocol};
 #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
 use crate::server::tls::{self, TLSAcceptor};
-use crate::{meters, ConnectionSettings, Meter};
+use crate::{ConnectionSettings, Meter, meters};
 use flume::{RecvError, SendError, Sender};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use tracing::{error, field, info, warn, Instrument};
+use tracing::{Instrument, error, field, info, warn};
 use uuid::Uuid;
 
 #[cfg(feature = "websocket")]
@@ -380,14 +380,22 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
     }
 
     pub async fn start(&mut self, link_type: LinkType) -> Result<(), Error> {
-        let listener = TcpListener::bind(&self.config.listen).await?;
+        let listener = TcpListener::bind(self.config.listen).await?;
+        self.serve(listener, link_type).await
+    }
+
+    /// Serve an already bound listener on the current runtime.
+    ///
+    /// The listener determines the address. Dropping the future stops accepting
+    /// connections. Existing connections run in their own tasks.
+    pub async fn serve(&mut self, listener: TcpListener, link_type: LinkType) -> Result<(), Error> {
         let delay = Duration::from_millis(self.config.next_connection_delay_ms);
         let mut count: usize = 0;
 
         let config = Arc::new(self.config.connections.clone());
         info!(
             config = self.config.name,
-            listen_addr = self.config.listen.to_string(),
+            listen_addr = %listener.local_addr()?,
             "Listening for remote connections",
         );
         loop {
@@ -515,9 +523,7 @@ async fn remote<P: Protocol>(
     };
 
     let (mut client_id, clean_session) = match &connect_packet {
-        Packet::Connect(ref connect, _, _, _, _) => {
-            (connect.client_id.clone(), connect.clean_session)
-        }
+        Packet::Connect(connect, _, _, _, _) => (connect.client_id.clone(), connect.clean_session),
         _ => unreachable!(),
     };
 
@@ -573,8 +579,12 @@ async fn remote<P: Protocol>(
     let mut send_disconnect = true;
 
     match link.start().await {
-        // Connection got closed. This shouldn't usually happen.
-        Ok(_) => error!("connection-stop"),
+        // The router has processed a client or server DISCONNECT.
+        // A second disconnect could hit a new connection using the same slot.
+        Ok(()) => {
+            info!("disconnected");
+            send_disconnect = false;
+        }
         // No need to send a disconnect message when disconnection
         // originated internally in the router.
         Err(remote::Error::Link(e)) => {

@@ -8,12 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-### Changed
-### Deprecated
-### Removed
-### Fixed 
-### Security
 
+- Serve pre-bound Tokio listeners through `Server::serve`.
+- Add server requirement indexes, TCP interoperability tests, and local fan-out and memory workloads.
+
+### Changed
+
+- Package the broker as `rumqttd-next` and the segmented log as `rumqttd-store-next`.
+  The library and executable retain the name `rumqttd`.
+- Require Rust 1.89 and use edition 2024. Update the TLS and WebSocket dependencies.
+- Use shared MQTT topic helpers and reduce the size of router channel events.
+
+### Fixed
+
+- Flush MQTT 5 protocol errors before closing when a client sends DISCONNECT in the same batch.
+- Encode reason-only MQTT 5 DISCONNECT packets without a trailing byte.
+- Reject router benchmark batches that would expire unread records.
+- Build both TLS backends together on systems where AWS-LC also provides `libcrypto`.
+- Count empty records toward segment retention in `rumqttd-store-next`.
+- Stop reading at MQTT DISCONNECT and avoid a second router disconnect on socket close.
+- Release the router thread when its final external sender is dropped.
+- Match topic names beginning with a multibyte UTF-8 character without slicing inside a character.
+- Enable Rustls and the X.509 parser when selecting certificate verification.
 
 ---
 

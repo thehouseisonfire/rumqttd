@@ -1,0 +1,33 @@
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: Rust formatting
+        language: system
+        entry: cargo fmt --all -- --check
+        types: [rust]
+        pass_filenames: false
+      - id: clippy
+        name: Workspace Clippy
+        language: system
+        entry: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
+        pass_filenames: false
+      - id: tests
+        name: Workspace tests
+        language: system
+        entry: cargo test --locked --workspace
+        files: '(\.rs$|Cargo\.(toml|lock)$)'
+        pass_filenames: false
+      - id: markdown-links
+        name: Local Markdown links
+        language: system
+        entry: python3 scripts/check-markdown-links.py
+        files: '(\.md$|scripts/check-markdown-links\.py$)'
+        pass_filenames: false
+      - id: spec-evidence
+        name: MQTT requirement references
+        language: system
+        entry: python3 scripts/check-spec.py
+        files: '^(docs/spec/|rumqttd/(src|tests)/|scripts/check-spec\.py)'
+        pass_filenames: false

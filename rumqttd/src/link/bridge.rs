@@ -1,40 +1,35 @@
 use flume::Sender;
 
 #[cfg(feature = "use-rustls")]
-use std::{
-    fs,
-    io::{BufReader, Cursor},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use std::{io, net::AddrParseError, time::Duration};
 
 use tokio::{
     net::TcpStream,
-    time::{sleep, sleep_until, Instant},
+    time::{Instant, sleep, sleep_until},
 };
 
 #[cfg(feature = "use-rustls")]
-use rustls_pemfile::Item;
-
-#[cfg(feature = "use-rustls")]
 use tokio_rustls::{
-    rustls::{
-        pki_types::{InvalidDnsNameError, ServerName},
-        ClientConfig, Error as TLSError, RootCertStore,
-    },
     TlsConnector,
+    rustls::{
+        ClientConfig, Error as TLSError, RootCertStore,
+        pki_types::{
+            CertificateDer, InvalidDnsNameError, PrivateKeyDer, ServerName,
+            pem::{self, PemObject},
+        },
+    },
 };
 
 use tracing::*;
 
 use crate::{
+    BridgeConfig, ConnectionId, Notification, Transport,
     link::{local::LinkError, network::Network},
     local::LinkBuilder,
     protocol::{self, Connect, Packet, PingReq, Protocol, QoS, RetainForwardRule, Subscribe},
     router::Event,
-    BridgeConfig, ConnectionId, Notification, Transport,
 };
 
 use super::network;
@@ -203,7 +198,7 @@ pub async fn tls_connect<P: AsRef<Path>>(
 ) -> Result<Box<dyn N>, BridgeError> {
     let mut root_cert_store = RootCertStore::empty();
 
-    for cert in rustls_pemfile::certs(&mut BufReader::new(Cursor::new(fs::read(ca_file)?))) {
+    for cert in CertificateDer::pem_file_iter(ca_file)? {
         root_cert_store.add(cert?)?;
     }
 
@@ -211,26 +206,18 @@ pub async fn tls_connect<P: AsRef<Path>>(
         return Err(BridgeError::NoValidCertInChain);
     }
 
-    let config = ClientConfig::builder().with_root_certificates(root_cert_store);
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(root_cert_store);
 
     let config = if let Some(ClientAuth {
         certs: certs_path,
         key: key_path,
     }) = client_auth_opt
     {
-        let certs = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(fs::read(certs_path)?)))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let key = loop {
-            match rustls_pemfile::read_one(&mut BufReader::new(Cursor::new(fs::read(key_path)?)))? {
-                Some(Item::Pkcs1Key(key)) => break key.into(),
-                Some(Item::Pkcs8Key(key)) => break key.into(),
-                Some(Item::Sec1Key(key)) => break key.into(),
-                None => return Err(BridgeError::NoValidCertInChain),
-                _ => {}
-            };
-        };
-
+        let certs = CertificateDer::pem_file_iter(certs_path)?.collect::<Result<Vec<_>, _>>()?;
+        let key = PrivateKeyDer::from_pem_file(key_path)?;
         config.with_client_auth_cert(certs, key)?
     } else {
         config.with_no_client_auth()
@@ -301,9 +288,9 @@ pub enum BridgeError {
     Io(#[from] io::Error),
     #[error("Network - {0}")]
     Network(#[from] network::Error),
-    #[error("Web Pki - {0}")]
     #[cfg(feature = "use-rustls")]
-    WebPki(#[from] webpki::Error),
+    #[error("Invalid PEM file - {0}")]
+    Pem(#[from] pem::Error),
     #[error("DNS name - {0}")]
     #[cfg(feature = "use-rustls")]
     DNSName(#[from] InvalidDnsNameError),

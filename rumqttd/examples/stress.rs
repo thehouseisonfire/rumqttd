@@ -2,9 +2,9 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use rumqttd::{
+    Broker, Notification,
     local::LinkRx,
     protocol::{Packet, Publish},
-    Broker, Notification,
 };
 
 use tokio::{

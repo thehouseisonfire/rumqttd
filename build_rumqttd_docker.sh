@@ -1,9 +1,5 @@
-#! /bin/sh
+#!/bin/sh
+set -eu
 
-set -ex
-
-docker build -t rumqttd .
-
-version=`awk -F ' = ' '$1 ~ /version/ { gsub(/[\"]/, "", $2); printf("%s",$2) }' rumqttd/Cargo.toml`
-docker tag rumqttd:latest bytebeamio/rumqttd:$version
-docker tag rumqttd:latest bytebeamio/rumqttd:latest
+version=$(awk -F '"' '/^version = / { print $2; exit }' rumqttd/Cargo.toml)
+docker build -t rumqttd:latest -t "rumqttd:$version" .

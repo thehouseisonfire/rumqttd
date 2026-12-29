@@ -1,0 +1,19 @@
+[package]
+name = "rumqttd-store-next"
+version = "0.20.0"
+description = "Segmented in-memory commit log for rumqttd-next"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rumqttd_store"
+
+[dependencies]
+bytes = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+pretty_assertions = "1"

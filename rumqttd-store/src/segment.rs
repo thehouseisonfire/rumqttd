@@ -50,7 +50,8 @@ where
     /// Push a new `T` in the segment.
     #[inline]
     pub(crate) fn push(&mut self, inner_type: T) {
-        self.total_size += inner_type.size() as u64;
+        // Even empty records occupy a slot and must advance retention.
+        self.total_size += inner_type.size().max(1) as u64;
         self.data.push(inner_type);
     }
 
@@ -72,7 +73,7 @@ where
         if idx >= self.len() {
             ret = None;
         } else {
-            let mut limit = idx + len;
+            let mut limit = idx.saturating_add(len);
 
             ret = Some(limit);
 
@@ -80,7 +81,7 @@ where
                 ret = None;
                 limit = self.len();
             }
-            let offsets = std::iter::repeat(cursor.0).zip(cursor.1..cursor.1 + limit);
+            let offsets = std::iter::repeat(cursor.0).zip(cursor.1..);
             let o = self.data[idx as usize..limit as usize]
                 .iter()
                 .cloned()

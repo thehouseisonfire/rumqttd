@@ -8,9 +8,9 @@ use parking_lot::Mutex;
 use tracing::{error, warn};
 
 use crate::{
+    Cursor, Notification,
     protocol::Packet,
     router::{FilterIdx, MAX_CHANNEL_CAPACITY},
-    Cursor, Notification,
 };
 
 use super::{Forward, IncomingMeter, OutgoingMeter};

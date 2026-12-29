@@ -2,16 +2,15 @@ on:
   pull_request:
     branches:
       - main
-    paths:
-      - '**.rs'
-      - 'Cargo.*'
-      - '*/Cargo.*'
-      - '.github/workflows/*'
+      - rumqttd-next
   push:
     branches:
       - main
+      - rumqttd-next
 
 name: CI
+permissions:
+  contents: read
 
 env:
   RUSTFLAGS: "-D warnings"
@@ -22,6 +21,38 @@ defaults:
     shell: bash
 
 jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo fmt --all -- --check
+      - run: python3 scripts/test_check_markdown_links.py
+      - run: python3 scripts/check-markdown-links.py
+      - run: python3 scripts/check-spec.py
+      - run: cargo audit
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Link the broker with Rustls and native TLS
+        run: cargo build --locked -p rumqttd-next --bin rumqttd --features use-native-tls
+      - run: cargo test --locked --workspace
+      - run: sudo apt-get update && sudo apt-get install -y mosquitto-clients
+      - run: cargo test --locked -p rumqttd-next --test protocol -- --ignored
+      - run: cargo run --locked -p benchmarks --bin routernxn -- benchmarks/scenarios/roundtrip.toml
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets --all-features
+
   test:
     name: Build and test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -41,7 +72,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -52,18 +83,20 @@ jobs:
           tool: cargo-hack,cargo-llvm-cov,nextest
 
       - name: Check rumqttd
-        run: cargo hack clippy --verbose --each-feature --no-dev-deps -p rumqttd
+        run: cargo hack clippy --locked --each-feature -p rumqttd-next
 
       - name: Check docs
         if: ${{ matrix.os != 'windows-latest' }}
-        run: cargo hack doc --verbose --no-deps --each-feature --no-dev-deps -p rumqttd
+        run: cargo hack doc --locked --no-deps --each-feature -p rumqttd-next
 
       - name: Doctests
-        run: cargo hack --each-feature test --doc -p rumqttd
+        run: cargo hack --locked --each-feature test --doc -p rumqttd-next
 
-      - name: Test rumqttd
+      - name: Collect broker and store coverage
         run: |
-            cargo hack --each-feature llvm-cov -p rumqttd --no-report nextest
+          cargo llvm-cov clean --workspace
+          cargo hack --locked --each-feature llvm-cov -p rumqttd-next --no-report nextest
+          cargo llvm-cov --locked -p rumqttd-store-next --no-report nextest
 
       - name: Combine coverage
         run: cargo llvm-cov report --lcov --output-path coverage.lcov

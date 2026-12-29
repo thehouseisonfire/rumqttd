@@ -16,4 +16,4 @@ Read `CONTRIBUTING.md` if you are contributing for the first time.
 ## Checklist:
 
 - [ ] Formatted with `cargo fmt`
-- [ ] Make an entry to `CHANGELOG.md` if it's relevant to the users of the library. If it's not relevant mention why.
+- [ ] Make an entry to `rumqttd/CHANGELOG.md` if it's relevant to the users of the library. If it's not relevant mention why.

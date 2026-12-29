@@ -3,14 +3,13 @@ use slab::Slab;
 use tracing::{info, trace};
 
 use crate::protocol::{
-    matches, ConnAck, ConnAckProperties, PingResp, PubAck, PubComp, PubRec, PubRel, Publish,
-    PublishProperties, SubAck, UnsubAck,
+    ConnAck, ConnAckProperties, PingResp, PubAck, PubComp, PubRec, PubRel, Publish,
+    PublishProperties, SubAck, UnsubAck, matches,
 };
 use crate::router::{DataRequest, FilterIdx, SubscriptionMeter, Waiters};
 use crate::{ConnectionId, Filter, Offset, RouterConfig, Topic};
 
-use crate::segments::{CommitLog, Position};
-use crate::Storage;
+use rumqttd_store::{CommitLog, Position, Storage};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::time::Instant;
@@ -34,7 +33,6 @@ impl From<PubWithProp> for PublishData {
     }
 }
 
-// TODO: remove this from here
 impl Storage for PublishData {
     // TODO: calculate size of publish properties as well!
     fn size(&self) -> usize {
@@ -435,8 +433,8 @@ impl AckLog {
 #[cfg(test)]
 mod test {
     use super::DataLog;
-    use crate::router::shared_subs::Strategy;
     use crate::RouterConfig;
+    use crate::router::shared_subs::Strategy;
 
     #[test]
     fn publish_filters_updating_correctly_on_new_topic_subscription() {

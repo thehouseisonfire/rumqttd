@@ -1,0 +1,4 @@
+subscribers = 4
+messages = 500000
+batch = 64
+payload_bytes = 1024

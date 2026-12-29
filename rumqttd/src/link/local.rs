@@ -1,13 +1,13 @@
+use crate::ConnectionId;
 use crate::protocol::{
     Filter, LastWill, LastWillProperties, Packet, Publish, QoS, RetainForwardRule, Subscribe,
     Unsubscribe,
 };
 use crate::router::Ack;
 use crate::router::{
+    Connection, Event, Notification, Registration, ShadowRequest,
     iobufs::{Incoming, Outgoing},
-    Connection, Event, Notification, ShadowRequest,
 };
-use crate::ConnectionId;
 use bytes::Bytes;
 use flume::{Receiver, RecvError, RecvTimeoutError, SendError, Sender, TrySendError};
 use parking_lot::lock_api::MutexGuard;
@@ -116,11 +116,11 @@ impl<'a> LinkBuilder<'a> {
         let outgoing_data_buffer = outgoing.buffer();
         let incoming_data_buffer = incoming.buffer();
 
-        let event = Event::Connect {
+        let event = Event::Connect(Box::new(Registration {
             connection,
             incoming,
             outgoing,
-        };
+        }));
 
         self.router_tx.send((0, event))?;
 
@@ -159,7 +159,7 @@ impl LinkTx {
         }
     }
 
-    pub fn buffer(&self) -> MutexGuard<RawMutex, VecDeque<Packet>> {
+    pub fn buffer(&self) -> MutexGuard<'_, RawMutex, VecDeque<Packet>> {
         self.recv_buffer.lock()
     }
 

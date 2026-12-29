@@ -15,7 +15,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::time::error::Elapsed;
 use tokio::{select, time};
-use tracing::{trace, Span};
+use tracing::{Span, trace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -24,7 +24,7 @@ pub enum Error {
     #[error("Zero keep alive")]
     ZeroKeepAlive,
     #[error("Not connect packet")]
-    NotConnectPacket(Packet),
+    NotConnectPacket(Box<Packet>),
     #[error("Network {0}")]
     Network(#[from] network::Error),
     #[error("Timeout")]
@@ -70,7 +70,7 @@ impl<P: Protocol> RemoteLink<P> {
         assigned_client_id: Option<String>,
     ) -> Result<RemoteLink<P>, Error> {
         let Packet::Connect(connect, props, lastwill, lastwill_props, _) = connect_packet else {
-            return Err(Error::NotConnectPacket(connect_packet));
+            return Err(Error::NotConnectPacket(Box::new(connect_packet)));
         };
 
         // Register this connection with the router. Router replys with ack which if ok will
@@ -105,13 +105,13 @@ impl<P: Protocol> RemoteLink<P> {
         let id = link_rx.id();
         Span::current().record("connection_id", id);
 
-        if let Some(mut packet) = notification.into() {
-            if let Packet::ConnAck(_ack, props) = &mut packet {
-                let mut new_props = props.clone().unwrap_or_default();
-                new_props.assigned_client_identifier = assigned_client_id;
-                *props = Some(new_props);
-                network.write(packet).await?;
-            }
+        if let Some(mut packet) = notification.into()
+            && let Packet::ConnAck(_ack, props) = &mut packet
+        {
+            let mut new_props = props.clone().unwrap_or_default();
+            new_props.assigned_client_identifier = assigned_client_id;
+            *props = Some(new_props);
+            network.write(packet).await?;
         }
 
         Ok(RemoteLink {
@@ -127,37 +127,59 @@ impl<P: Protocol> RemoteLink<P> {
 
     pub async fn start(&mut self) -> Result<(), Error> {
         self.network.set_keepalive(self.connect.keep_alive);
+        let mut closing = false;
 
-        // Note:
-        // Shouldn't result in bounded queue deadlocks because of blocking n/w send
         loop {
             select! {
-                o = self.network.read() => {
+                o = self.network.read(), if !closing => {
                     let packet = o?;
-                    let len = {
+                    let (pending, disconnect) = {
                         let mut buffer = self.link_tx.buffer();
+                        let pending = !buffer.is_empty();
                         buffer.push_back(packet);
-                        self.network.readv(&mut buffer)?;
-                        buffer.len()
+                        let len = self.network.readv(&mut buffer)?;
+                        trace!("Packets read from network, count = {}", len);
+                        (pending, matches!(buffer.back(), Some(Packet::Disconnect(..))))
                     };
 
-                    trace!("Packets read from network, count = {}", len);
-                    self.link_tx.notify().await?;
+                    // The router swaps the entire buffer on each wakeup. A pending
+                    // wakeup already covers the final batch. Keep the bounded send
+                    // for ongoing traffic so a busy router still applies backpressure.
+                    if !pending || !disconnect {
+                        self.link_tx.notify().await?;
+                    }
+                    // The router can reject an earlier packet in this batch.
+                    // Stop reading and wait for its reply or channel closure.
+                    closing = disconnect;
                 }
-                // Receive from router when previous when state isn't in collision
-                // due to previously received data request
                 o = self.link_rx.exchange(&mut self.notifications) => {
-                    o?;
+                    match o {
+                        Err(LinkError::Recv(RecvError::Disconnected)) if closing => return Ok(()),
+                        other => other?,
+                    }
                     let mut packets = VecDeque::new();
                     let mut unscheduled = false;
 
                     for notif in self.notifications.drain(..) {
+                        if closing && !matches!(notif, Notification::Disconnect(..)) {
+                            continue;
+                        }
                         if let Some(packet) = notif.into() {
                             packets.push_back(packet);
                         } else {
                             unscheduled = true;
                         }
-
+                    }
+                    if matches!(packets.back(), Some(Packet::Disconnect(..))) {
+                        // The router has released this slot. Even a failed final
+                        // write must not trigger a second disconnect for its ID.
+                        if let Err(error) = self.network.writev(packets).await {
+                            trace!(?error, "could not send final DISCONNECT");
+                        }
+                        return Ok(());
+                    }
+                    if closing {
+                        continue;
                     }
                     self.network.writev(packets).await?;
                     if unscheduled {
@@ -190,7 +212,7 @@ where
 
     let (connect, _props, login) = match packet {
         Packet::Connect(ref connect, ref props, _, _, ref login) => (connect, props, login),
-        packet => return Err(Error::NotConnectPacket(packet)),
+        packet => return Err(Error::NotConnectPacket(Box::new(packet))),
     };
 
     Span::current().record("client_id", &connect.client_id);
@@ -255,10 +277,10 @@ async fn handle_auth(
     }
 
     if let Some(pairs) = &config.auth {
-        if let Some(stored_password) = pairs.get(username) {
-            if stored_password.as_bytes().ct_eq(password.as_bytes()).into() {
-                return Ok(());
-            }
+        if let Some(stored_password) = pairs.get(username)
+            && stored_password.as_bytes().ct_eq(password.as_bytes()).into()
+        {
+            return Ok(());
         }
 
         return Err(Error::InvalidAuth);
@@ -271,7 +293,7 @@ async fn handle_auth(
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use crate::{protocol::Login, ConnectionSettings};
+    use crate::{ConnectionSettings, protocol::Login};
 
     use super::handle_auth;
 

@@ -1,8 +1,8 @@
 use slab::Slab;
 
-use crate::protocol::LastWillProperties;
 use crate::Filter;
-use crate::{protocol::LastWill, Topic};
+use crate::protocol::LastWillProperties;
+use crate::{Topic, protocol::LastWill};
 use std::collections::{HashMap, HashSet};
 
 use super::ConnectionEvents;

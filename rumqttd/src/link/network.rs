@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
 };
-use tokio::time::{error::Elapsed, Duration};
+use tokio::time::{Duration, error::Elapsed};
 
 use crate::protocol::{self, Packet, Protocol};
 
@@ -110,25 +110,24 @@ impl<P: Protocol> Network<P> {
         }
     }
 
-    /// Read packets in bulk. This allow replies to be in bulk. This method is used
-    /// after the connection is established to read a bunch of incoming packets
+    /// Decode buffered packets up to and including the first DISCONNECT.
     pub fn readv(&mut self, packets: &mut VecDeque<Packet>) -> Result<usize, Error> {
-        loop {
+        while !matches!(packets.back(), Some(Packet::Disconnect(..))) {
             match self
                 .protocol
                 .read_mut(&mut self.read, self.max_incoming_size)
             {
                 Ok(packet) => {
                     packets.push_back(packet);
-                    let connection_buffer_length = packets.len();
-                    if connection_buffer_length >= self.max_connection_buffer_len {
-                        return Ok(connection_buffer_length);
+                    if packets.len() >= self.max_connection_buffer_len {
+                        break;
                     }
                 }
-                Err(protocol::Error::InsufficientBytes(_)) => return Ok(packets.len()),
+                Err(protocol::Error::InsufficientBytes(_)) => break,
                 Err(e) => return Err(io::Error::new(ErrorKind::InvalidData, e.to_string()).into()),
             }
         }
+        Ok(packets.len())
     }
 
     pub async fn write(&mut self, packet: Packet) -> Result<(), Error> {
@@ -139,14 +138,59 @@ impl<P: Protocol> Network<P> {
     }
 
     pub async fn writev(&mut self, packets: VecDeque<Packet>) -> Result<(), Error> {
+        let disconnect = matches!(packets.back(), Some(Packet::Disconnect(..)));
         for packet in packets {
             Protocol::write(&self.protocol, packet, &mut self.write)?;
         }
         self.socket.write_all(&self.write).await?;
         self.write.clear();
+        if disconnect {
+            self.socket.flush().await?;
+        }
         Ok(())
     }
 }
 
 pub trait N: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T> N for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Disconnect, DisconnectReasonCode, v4::V4, v5::V5};
+
+    #[tokio::test]
+    async fn final_disconnect_flushes_a_buffered_transport() {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let socket = tokio::io::BufStream::new(socket);
+        let mut network = Network::new(Box::new(socket), 1024, 16, V5);
+        let disconnect = Disconnect {
+            reason_code: DisconnectReasonCode::TopicAliasInvalid,
+        };
+
+        network
+            .writev(VecDeque::from([Packet::Disconnect(disconnect, None)]))
+            .await
+            .unwrap();
+        drop(network);
+
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
+            .await
+            .expect("transport did not close")
+            .unwrap();
+        assert_eq!(received, [0xe0, 1, 0x94]);
+    }
+
+    #[test]
+    fn disconnect_ends_the_batch_even_with_more_bytes_buffered() {
+        let (socket, _peer) = tokio::io::duplex(64);
+        let mut network = Network::new(Box::new(socket), 1024, 16, V4);
+        // PINGREQ, DISCONNECT, and a frame that must never be processed.
+        network.read.extend_from_slice(&[0xc0, 0, 0xe0, 0, 0xc0, 0]);
+        let mut packets = VecDeque::new();
+        assert_eq!(network.readv(&mut packets).unwrap(), 2);
+        assert!(matches!(packets.back(), Some(Packet::Disconnect(..))));
+        assert_eq!(&network.read[..], &[0xc0, 0]);
+    }
+}

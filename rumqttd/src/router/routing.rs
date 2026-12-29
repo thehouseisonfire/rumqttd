@@ -7,9 +7,9 @@ use crate::protocol::{
 use crate::router::alertlog::alert;
 use crate::router::scheduler::{PauseReason, Tracker};
 use crate::router::{ConnectionEvents, Forward};
-use crate::segments::Position;
 use crate::*;
-use flume::{bounded, Receiver, RecvError, Sender, TryRecvError};
+use flume::{Receiver, RecvError, Sender, TryRecvError, bounded};
+use rumqttd_store::Position;
 use slab::Slab;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::Utf8Error;
@@ -25,18 +25,12 @@ use super::logs::{AckLog, DataLog};
 use super::scheduler::{ScheduleReason, Scheduler};
 use super::shared_subs::SharedGroup;
 use super::{
-    packetid, Connection, DataRequest, Event, FilterIdx, Meter, Notification, Print, RouterMeter,
-    ShadowRequest, MAX_CHANNEL_CAPACITY, MAX_SCHEDULE_ITERATIONS,
+    Connection, DataRequest, Event, FilterIdx, MAX_CHANNEL_CAPACITY, MAX_SCHEDULE_ITERATIONS,
+    Meter, Notification, Print, RouterMeter, ShadowRequest, packetid,
 };
 
 #[derive(Error, Debug)]
 pub enum RouterError {
-    #[error("Receive error = {0}")]
-    Recv(#[from] RecvError),
-    #[error("Try Receive error = {0}")]
-    TryRecv(#[from] TryRecvError),
-    #[error("Disconnection")]
-    Disconnected,
     #[error("Topic not utf-8")]
     NonUtf8Topic(#[from] Utf8Error),
     #[cfg(feature = "validate-tenant-prefix")]
@@ -86,14 +80,6 @@ pub struct Router {
     scheduler: Scheduler,
     /// Parked requests that are ready because of new data on the subscription
     notifications: VecDeque<(ConnectionId, DataRequest)>,
-    /// Channel receiver to receive data from all the active connections and
-    /// replicators. Each connection will have a tx handle which they use
-    /// to send data and requests to router
-    router_rx: Receiver<(ConnectionId, Event)>,
-    /// Channel sender to send data to this router. This is given to active
-    /// network connections, local connections and replicators to communicate
-    /// with this router
-    router_tx: Sender<(ConnectionId, Event)>,
     /// Router metrics
     router_meters: RouterMeter,
     /// Buffer for cache exchange of incoming packets
@@ -106,8 +92,6 @@ pub struct Router {
 
 impl Router {
     pub fn new(router_id: RouterId, config: RouterConfig) -> Router {
-        let (router_tx, router_rx) = bounded(1000);
-
         let meters = Slab::with_capacity(10);
         let alerts = Slab::with_capacity(10);
         let connections = Slab::with_capacity(config.max_connections);
@@ -137,8 +121,6 @@ impl Router {
             ackslog,
             scheduler: Scheduler::with_capacity(max_connections),
             notifications: VecDeque::with_capacity(1024),
-            router_rx,
-            router_tx,
             router_meters: router_metrics,
             cache: Some(VecDeque::with_capacity(MAX_CHANNEL_CAPACITY)),
             shared_subscriptions: HashMap::new(),
@@ -146,57 +128,22 @@ impl Router {
         }
     }
 
-    /// Gets handle to the router. This is not a public method to ensure that link
-    /// is created only after the router starts
-    fn link(&self) -> Sender<(ConnectionId, Event)> {
-        self.router_tx.clone()
-    }
-
-    // pub(crate) fn get_replica_handle(&mut self, _replica_id: NodeId) -> (LinkTx, LinkRx) {
-    //     unimplemented!()
-    // }
-
-    /// Starts the router in a background thread and returns link to it. Link
-    /// to communicate with router should only be returned only after it starts.
-    /// For that reason, all the public methods should start the router in the
-    /// background
+    /// Run until the final sender held by a broker, listener or link is dropped.
     #[tracing::instrument(skip_all)]
     pub fn spawn(mut self) -> Sender<(ConnectionId, Event)> {
-        let router = thread::Builder::new().name(format!("router-{}", self.id));
-        let link = self.link();
-        router
-            .spawn(move || {
-                let e = self.run(0);
-                error!(reason=?e, "Router done!");
-            })
-            .unwrap();
-        link
+        let (tx, rx) = bounded(1000);
+        thread::Builder::new()
+            .name(format!("router-{}", self.id))
+            .spawn(move || while self.run_inner(&rx).is_ok() {})
+            .expect("failed to spawn router thread");
+        tx
     }
 
-    /// Waits on incoming events when ready queue is empty.
-    /// After pulling 1 event, tries to pull 500 more events
-    /// before polling ready queue 100 times (connections)
-    #[tracing::instrument(skip_all)]
-    fn run(&mut self, count: usize) -> Result<(), RouterError> {
-        match count {
-            0 => loop {
-                self.run_inner()?;
-            },
-            n => {
-                for _ in 0..n {
-                    self.run_inner()?;
-                }
-            }
-        };
-
-        Ok(())
-    }
-
-    fn run_inner(&mut self) -> Result<(), RouterError> {
+    fn run_inner(&mut self, rx: &Receiver<(ConnectionId, Event)>) -> Result<(), RecvError> {
         // Block on incoming events if there are no ready connections for consumption
         if self.consume().is_none() {
             // trace!("{}:: {:20} {:20} {:?}", self.id, "", "done-await", self.readyqueue);
-            let (id, data) = self.router_rx.recv()?;
+            let (id, data) = rx.recv()?;
             self.events(id, data);
         }
 
@@ -206,9 +153,9 @@ impl Router {
         // bulks which in turn increases efficiency
         for _ in 0..500 {
             // All these methods will handle state and errors
-            match self.router_rx.try_recv() {
+            match rx.try_recv() {
                 Ok((id, data)) => self.events(id, data),
-                Err(TryRecvError::Disconnected) => return Err(RouterError::Disconnected),
+                Err(TryRecvError::Disconnected) => return Err(RecvError::Disconnected),
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -236,11 +183,11 @@ impl Router {
         let _guard = span.enter();
 
         match data {
-            Event::Connect {
-                connection,
-                incoming,
-                outgoing,
-            } => self.handle_new_connection(connection, incoming, outgoing),
+            Event::Connect(registration) => self.handle_new_connection(
+                registration.connection,
+                registration.incoming,
+                registration.outgoing,
+            ),
             Event::NewMeter(tx) => self.handle_new_meter(tx),
             Event::NewAlert(tx) => self.handle_new_alert(tx),
             Event::DeviceData => self.handle_device_payload(id),
@@ -365,10 +312,11 @@ impl Router {
         assert_eq!(self.scheduler.add(tracker), connection_id);
 
         // Check if there are multiple data requests on same filter.
-        debug_assert!(self
-            .scheduler
-            .check_tracker_duplicates(connection_id)
-            .is_none());
+        debug_assert!(
+            self.scheduler
+                .check_tracker_duplicates(connection_id)
+                .is_none()
+        );
 
         let ack = ConnAck {
             session_present: !clean_session && previous_session,
@@ -1204,7 +1152,9 @@ fn append_to_commitlog(
         .as_ref()
         .is_some_and(|p| !p.subscription_identifiers.is_empty())
     {
-        error!("A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier");
+        error!(
+            "A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier"
+        );
         return Err(RouterError::Disconnect(
             DisconnectReasonCode::MalformedPacket,
         ));
@@ -1218,13 +1168,13 @@ fn append_to_commitlog(
 
     // Ensure that only clients associated with a tenant can publish to tenant's topic
     #[cfg(feature = "validate-tenant-prefix")]
-    if let Some(tenant_prefix) = &connection.tenant_prefix {
-        if !topic.starts_with(tenant_prefix) {
-            return Err(RouterError::BadTenant(
-                tenant_prefix.to_owned(),
-                topic.to_owned(),
-            ));
-        }
+    if let Some(tenant_prefix) = &connection.tenant_prefix
+        && !topic.starts_with(tenant_prefix)
+    {
+        return Err(RouterError::BadTenant(
+            tenant_prefix.to_owned(),
+            topic.to_owned(),
+        ));
     }
 
     if publish.payload.is_empty() {
@@ -1279,7 +1229,9 @@ fn append_will_message(
         .as_ref()
         .is_some_and(|p| !p.subscription_identifiers.is_empty())
     {
-        error!("A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier");
+        error!(
+            "A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier"
+        );
         return Err(RouterError::Disconnect(
             DisconnectReasonCode::MalformedPacket,
         ));
@@ -1289,13 +1241,13 @@ fn append_will_message(
 
     // Ensure that only clients associated with a tenant can publish to tenant's topic
     #[cfg(feature = "validate-tenant-prefix")]
-    if let Some(tenant_prefix) = tenant_prefix {
-        if !topic.starts_with(&tenant_prefix) {
-            return Err(RouterError::BadTenant(
-                tenant_prefix.to_owned(),
-                topic.to_owned(),
-            ));
-        }
+    if let Some(tenant_prefix) = tenant_prefix
+        && !topic.starts_with(&tenant_prefix)
+    {
+        return Err(RouterError::BadTenant(
+            tenant_prefix.to_owned(),
+            topic.to_owned(),
+        ));
     }
 
     if publish.payload.is_empty() {
@@ -1432,9 +1384,7 @@ fn forward_device_data(
 
     trace!(
         "Reading from datalog: {}[{}, {}]",
-        request.filter,
-        request.cursor.0,
-        request.cursor.1
+        request.filter, request.cursor.0, request.cursor.1
     );
 
     let mut inflight_slots = if request.qos != 0 {
@@ -1722,15 +1672,14 @@ fn validate_subscription(
 ) -> Result<(), RouterError> {
     trace!(
         "validate subscription = {}, tenant = {:?}",
-        filter.path,
-        connection.tenant_prefix
+        filter.path, connection.tenant_prefix
     );
     // Ensure that only client devices of the tenant can
     #[cfg(feature = "validate-tenant-prefix")]
-    if let Some(tenant_prefix) = &connection.tenant_prefix {
-        if !filter.path.starts_with(tenant_prefix) {
-            return Err(RouterError::InvalidFilterPrefix(filter.path.to_owned()));
-        }
+    if let Some(tenant_prefix) = &connection.tenant_prefix
+        && !filter.path.starts_with(tenant_prefix)
+    {
+        return Err(RouterError::InvalidFilterPrefix(filter.path.to_owned()));
     }
 
     if filter.path.starts_with('$') && !filter.path.starts_with("$share") {

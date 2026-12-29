@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{
-    scheduler::{PauseReason, Tracker},
     ConnectionEvents,
+    scheduler::{PauseReason, Tracker},
 };
 
 pub struct Graveyard {

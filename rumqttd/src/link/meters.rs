@@ -1,5 +1,5 @@
-use crate::router::{Event, Meter};
 use crate::ConnectionId;
+use crate::router::{Event, Meter};
 use flume::{Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryRecvError, TrySendError};
 
 #[derive(Debug, thiserror::Error)]
