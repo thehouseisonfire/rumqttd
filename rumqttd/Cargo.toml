@@ -59,3 +59,8 @@ allow-duplicate-clientid = []
 tokio = { version = "1.36", features = ["process", "test-util"] }
 config = "0.14"
 pretty_assertions = "1.4.0"
+rumqttc_v4 = { package = "rumqttc-v4-next", version = "0.35", default-features = false, features = ["websocket"] }
+# Keep AWS-LC out of native-TLS-only test builds, which link system OpenSSL.
+rumqttc_v5 = { package = "rumqttc-next", version = "0.35", default-features = false, features = ["use-rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tempfile = "3"

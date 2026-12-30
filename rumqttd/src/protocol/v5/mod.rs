@@ -392,6 +392,10 @@ impl Protocol for V5 {
                     connect::read(fixed_header, packet)?;
                 Packet::Connect(connect, properties, will, willproperties, login)
             }
+            PacketType::ConnAck => {
+                let (connack, properties) = connack::read(fixed_header, packet)?;
+                Packet::ConnAck(connack, properties)
+            }
             PacketType::Publish => {
                 let (publish, properties) = publish::read(fixed_header, packet)?;
                 Packet::Publish(publish, properties)
@@ -476,5 +480,22 @@ impl Protocol for V5 {
             _ => unreachable!(),
         };
         Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_connack_with_receive_maximum() {
+        let mut buf = BytesMut::from(&[0x20, 6, 0, 0, 3, 0x21, 0, 20][..]);
+        let Packet::ConnAck(ack, Some(properties)) = V5.read_mut(&mut buf, 1024).unwrap() else {
+            panic!("expected CONNACK with properties");
+        };
+        assert_eq!(ack.code, ConnectReturnCode::Success);
+        assert!(!ack.session_present);
+        assert_eq!(properties.receive_max, Some(20));
+        assert!(buf.is_empty());
     }
 }

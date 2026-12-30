@@ -920,7 +920,10 @@
       "summary": "The Server might grant a lower maximum QoS than the subscriber requested. The QoS of Payload Messages sent in response to a Subscription MUST be the minimum of the QoS of the originally published message and the maximum QoS granted by the Server. The server is permitted to send duplicate copies of a message to a subscriber in the case where the original message was published with QoS 1 and the maximum QoS granted was QoS 0.",
       "source_anchor": "_Toc384800440",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::forward_device_data",
+      "test_coverage": "rumqttd/tests/interop.rs::both_clients_complete_all_qos_levels_in_both_directions",
+      "scope": "All nine publish and subscription QoS pairs over a single matching filter with both versions of publisher and subscriber."
     },
     {
       "id": "MQTT-3.8.4-6",

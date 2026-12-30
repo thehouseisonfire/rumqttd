@@ -45,6 +45,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y mosquitto-clients
       - run: cargo test --locked -p rumqttd-next --test protocol -- --ignored
       - run: cargo run --locked -p benchmarks --bin routernxn -- benchmarks/scenarios/roundtrip.toml
+      - name: Check MQTT 3.1.1 and 5 TCP workloads
+        run: |
+          cargo build --locked -p rumqttd-next --bin rumqttd -p benchmarks --bin tcp
+          python3 scripts/bench-tcp.py --mode smoke --broker target/debug/rumqttd --driver target/debug/tcp
 
   msrv:
     runs-on: ubuntu-latest

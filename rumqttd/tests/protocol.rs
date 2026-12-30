@@ -319,24 +319,31 @@ async fn mosquitto_retained_roundtrip() {
     use tokio::{process::Command, time::timeout};
 
     let listeners = start().await;
-    for (version, addr) in [("mqttv311", listeners.v4), ("mqttv5", listeners.v5)] {
-        let port = addr.port().to_string();
-        let args = [
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &port,
-            "-V",
-            version,
-            "-q",
-            "1",
-            "-t",
-            version,
-        ];
-        for (program, options) in [
-            ("mosquitto_pub", ["-r", "-m", "retained"]),
-            ("mosquitto_sub", ["-C", "1", "-N"]),
+    let v4 = ("mqttv311", listeners.v4.port().to_string());
+    let v5 = ("mqttv5", listeners.v5.port().to_string());
+    for (publisher, subscriber, qos) in [
+        (&v4, &v4, "1"),
+        (&v5, &v5, "1"),
+        (&v4, &v5, "2"),
+        (&v5, &v4, "2"),
+    ] {
+        let topic = format!("mosquitto/{}/{}", publisher.0, subscriber.0);
+        for (program, (version, port), options) in [
+            ("mosquitto_pub", publisher, ["-r", "-m", "retained"]),
+            ("mosquitto_sub", subscriber, ["-C", "1", "-N"]),
         ] {
+            let args = [
+                "-h",
+                "127.0.0.1",
+                "-p",
+                port,
+                "-V",
+                version,
+                "-q",
+                qos,
+                "-t",
+                &topic,
+            ];
             let output = timeout(
                 Duration::from_secs(5),
                 Command::new(program)

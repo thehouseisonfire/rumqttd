@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add `Broker::try_new` and `Router::try_new` for fallible construction and export `BrokerError`.
 - Serve pre-bound Tokio listeners through `Server::serve`.
-- Add server requirement indexes, TCP interoperability tests, and local fan-out and memory workloads.
+- Add server requirement indexes, published-client interoperability tests and local router workloads.
+- Measure TCP latency, fan-in, fan-out, connection churn and slow readers on Linux.
 
 ### Changed
 
@@ -27,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cap live and retained deliveries at the lower of published and granted QoS.
+- Decode MQTT 5 CONNACK packets through the public protocol codec.
 - Honor MQTT 5 Receive Maximum for fresh, retained and retransmitted publications on each connection.
 - Keep control responses flowing when the outgoing QoS window is full.
 - Preserve message expiry across QoS 2 handshakes, retained reads and session resumption.

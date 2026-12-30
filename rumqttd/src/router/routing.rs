@@ -1354,7 +1354,7 @@ fn forward_device_data(
         publishes.len()
     );
 
-    let qos = request.qos;
+    let max_qos = protocol::qos(request.qos).unwrap();
     request.read_count += publishes.len();
     request.cursor = next;
     let status = if caughtup {
@@ -1397,7 +1397,9 @@ fn forward_device_data(
             expiry,
         } = data;
         expiry.apply(&mut properties, now);
-        publish.qos = protocol::qos(qos).unwrap();
+        if publish.qos > max_qos {
+            publish.qos = max_qos;
+        }
 
         // DUP describes delivery on this connection only.
         publish.dup = false;

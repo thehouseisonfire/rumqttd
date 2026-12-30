@@ -1589,10 +1589,13 @@
       "section_number": "3.8.4",
       "section_title": "SUBSCRIBE Actions",
       "obligation": "MUST",
-      "summary": "The SUBACK packet sent by the Server to the Client MUST contain a Reason Code for each Topic Filter/Subscription Option pair . This Reason Code MUST either show the maximum QoS that was granted for that Subscription or indicate that the subscription failed .",
+      "summary": "The delivery QoS must be the lower of the original publication QoS and the maximum QoS granted for the subscription.",
       "source_anchor": "_Toc473620190",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::forward_device_data",
+      "test_coverage": "rumqttd/tests/interop.rs::both_clients_complete_all_qos_levels_in_both_directions",
+      "scope": "All nine publish and subscription QoS pairs over a single matching filter with both versions of publisher and subscriber."
     },
     {
       "id": "MQTT-3.9.2-1",
