@@ -1666,8 +1666,9 @@ mod registration_tests {
                 let mut router = router();
                 let (tx, rx) = bounded(1);
                 let mut cx = Context::from_waker(Waker::noop());
-                let mut old =
-                    Box::pin(LinkBuilder::new("old", tx.clone()).build_remote(v5, deadline()));
+                let mut old = std::pin::pin!(
+                    LinkBuilder::new("old", tx.clone()).build_remote(v5, deadline())
+                );
                 assert!(old.as_mut().poll(&mut cx).is_pending());
                 router.run_inner(&rx).unwrap();
                 let Poll::Ready(Ok(link)) = old.as_mut().poll(&mut cx) else {
@@ -1680,7 +1681,8 @@ mod registration_tests {
                 // A later CONNECT must not overtake the blocked disconnect.
                 let (id, event) = rx.try_recv().unwrap();
                 router.events(id, event);
-                let mut new = Box::pin(LinkBuilder::new("next", tx).build_remote(v5, deadline()));
+                let mut new =
+                    std::pin::pin!(LinkBuilder::new("next", tx).build_remote(v5, deadline()));
                 assert!(new.as_mut().poll(&mut cx).is_pending());
                 router.run_inner(&rx).unwrap();
                 let Poll::Ready(Ok(RemoteRegistration { rx: receiver, .. })) =
@@ -1704,8 +1706,9 @@ mod registration_tests {
                 let mut router = router();
                 let (tx, rx) = bounded(1);
                 let mut cx = Context::from_waker(Waker::noop());
-                let mut old =
-                    Box::pin(LinkBuilder::new("old", tx.clone()).build_remote(v5, deadline()));
+                let mut old = std::pin::pin!(
+                    LinkBuilder::new("old", tx.clone()).build_remote(v5, deadline())
+                );
                 assert!(old.as_mut().poll(&mut cx).is_pending());
                 router.run_inner(&rx).unwrap();
                 let Poll::Ready(Ok(link)) = old.as_mut().poll(&mut cx) else {
@@ -1721,7 +1724,8 @@ mod registration_tests {
                 }
                 assert_eq!(tx.sender_count(), senders + 1);
                 drop(link);
-                let mut new = Box::pin(LinkBuilder::new("next", tx).build_remote(v5, deadline()));
+                let mut new =
+                    std::pin::pin!(LinkBuilder::new("next", tx).build_remote(v5, deadline()));
                 assert!(new.as_mut().poll(&mut cx).is_pending());
                 router.run_inner(&rx).unwrap();
                 assert!(router.connection_map.contains_key("old"));
@@ -2233,7 +2237,7 @@ mod registration_tests {
             let (tx, rx) = bounded(2);
             let mut cx = Context::from_waker(Waker::noop());
             let mut active =
-                Box::pin(LinkBuilder::new("client", tx.clone()).build_remote(v5, deadline()));
+                std::pin::pin!(LinkBuilder::new("client", tx.clone()).build_remote(v5, deadline()));
             assert!(active.as_mut().poll(&mut cx).is_pending());
             assert_eq!(rx.len(), 1);
             router.run_inner(&rx).unwrap();
@@ -2244,7 +2248,7 @@ mod registration_tests {
             };
             let owner = router.obufs[receiver.id()].buffer();
             let mut late =
-                Box::pin(LinkBuilder::new("client", tx.clone()).build_remote(v5, deadline()));
+                std::pin::pin!(LinkBuilder::new("client", tx.clone()).build_remote(v5, deadline()));
             assert!(late.as_mut().poll(&mut cx).is_pending());
             assert_eq!(rx.len(), 1);
             tokio::time::advance(Duration::from_secs(10)).await;
@@ -2288,7 +2292,7 @@ mod registration_tests {
             let mut router = router();
             let (tx, rx) = bounded(1);
             let mut cx = Context::from_waker(Waker::noop());
-            let mut request = Box::pin(
+            let mut request = std::pin::pin!(
                 LinkBuilder::new("first", tx.clone())
                     .clean_session(false)
                     .build_remote(true, deadline()),
@@ -2333,7 +2337,7 @@ mod registration_tests {
             );
 
             let mut replacement =
-                Box::pin(LinkBuilder::new("next", tx).build_remote(false, deadline()));
+                std::pin::pin!(LinkBuilder::new("next", tx).build_remote(false, deadline()));
             assert!(replacement.as_mut().poll(&mut cx).is_pending());
             router.run_inner(&rx).unwrap();
             assert_eq!(router.connection_map["next"], id);
