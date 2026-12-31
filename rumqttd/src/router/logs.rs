@@ -3,8 +3,8 @@ use slab::Slab;
 use tracing::{debug, info};
 
 use crate::protocol::{
-    ConnAck, ConnAckProperties, PingResp, PubAck, PubComp, PubRec, PubRel, Publish,
-    PublishProperties, SubAck, UnsubAck, matches,
+    PingResp, PubAck, PubComp, PubRec, PubRel, Publish, PublishProperties, SubAck, UnsubAck,
+    matches,
 };
 use crate::router::{DataRequest, FilterIdx, SubscriptionMeter, Waiters};
 use crate::{ConnectionId, Filter, Offset, RouterConfig, Topic};
@@ -360,14 +360,9 @@ impl AckLog {
     /// New log
     pub fn new() -> AckLog {
         AckLog {
-            committed: VecDeque::with_capacity(100),
+            committed: VecDeque::new(),
             recorded: HashMap::new(),
         }
-    }
-
-    pub fn connack(&mut self, id: ConnectionId, ack: ConnAck, props: Option<ConnAckProperties>) {
-        let ack = Ack::ConnAck(id, ack, props);
-        self.committed.push_back(ack);
     }
 
     pub fn suback(&mut self, ack: SubAck) {

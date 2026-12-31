@@ -1,8 +1,8 @@
 use super::wills::{PendingWills, Will};
 use crate::protocol::{
-    ConnAck, ConnAckProperties, ConnectReturnCode, Disconnect, DisconnectReasonCode, Packet,
-    PingResp, PubAck, PubAckReason, PubRec, PubRecReason, PubRel, PubRelReason, Publish,
-    PublishProperties, QoS, SubAck, SubscribeReasonCode, UnsubAck, UnsubAckReason,
+    Disconnect, DisconnectReasonCode, Packet, PingResp, PubAck, PubAckReason, PubRec, PubRecReason,
+    PubRel, PubRelReason, Publish, PublishProperties, QoS, SubAck, SubscribeReasonCode, UnsubAck,
+    UnsubAckReason,
 };
 use crate::router::Forward;
 use crate::router::alertlog::alert;
@@ -20,10 +20,13 @@ use tracing::{debug, error, info, trace, warn};
 
 use super::alertlog::{Alert, AlertLog};
 use super::graveyard::{Graveyard, SessionState};
-use super::iobufs::{Incoming, Outgoing};
 use super::logs::{AckLog, DataLog, PublishData};
 use super::scheduler::{ScheduleReason, Scheduler};
 use super::shared_subs::SharedGroup;
+use super::{
+    Accepted, Disconnects, Registration, TOPIC_ALIAS_MAX,
+    iobufs::{Incoming, IncomingBuffer, Outgoing, OutgoingBuffer},
+};
 use super::{
     Connection, DataRequest, Event, FilterIdx, MAX_CHANNEL_CAPACITY, MAX_SCHEDULE_ITERATIONS,
     Meter, Notification, Print, RouterMeter, ShadowRequest, packetid,
@@ -43,9 +46,6 @@ pub enum RouterError {
     #[error("Disconnection (Reason: {0:?})")]
     Disconnect(DisconnectReasonCode),
 }
-
-// TODO: set this to some appropriate value
-const TOPIC_ALIAS_MAX: u16 = 4096;
 
 pub(crate) struct RouterHandle {
     pub tx: Sender<(ConnectionId, Event)>,
@@ -87,6 +87,8 @@ pub struct Router {
     /// Each complete $share/<group>/<filter> has a distinct cursor.
     shared_subscriptions: HashMap<String, SharedGroup>,
     pending_wills: PendingWills,
+    disconnects: Arc<Disconnects>,
+    draining_disconnects: std::vec::IntoIter<(ConnectionId, OutgoingBuffer)>,
 }
 
 impl Router {
@@ -128,6 +130,8 @@ impl Router {
             cache: Some(VecDeque::with_capacity(MAX_CHANNEL_CAPACITY)),
             shared_subscriptions: HashMap::new(),
             pending_wills: PendingWills::default(),
+            disconnects: Arc::default(),
+            draining_disconnects: Default::default(),
         })
     }
 
@@ -169,7 +173,7 @@ impl Router {
                 self.publish_will(will);
             }
         }
-        if self.consume().is_none() {
+        if self.consume().is_none() && self.draining_disconnects.len() == 0 {
             let (id, data) = match self.next_deadline() {
                 None => rx.recv()?,
                 Some(deadline) => match rx.recv_deadline(deadline) {
@@ -188,7 +192,16 @@ impl Router {
         // Accumulating more data lets requests retrieve bigger
         // bulks which in turn increases efficiency
         for _ in 0..500 {
-            // All these methods will handle state and errors
+            // Charge every disconnect to the normal event budget. Resume
+            // a large batch before reading anything behind its marker.
+            if let Some((id, owner)) = self.draining_disconnects.next() {
+                self.events(id, Event::Disconnect(owner));
+                if self.draining_disconnects.len() == 0 {
+                    // Release the burst allocation even if the channel stays idle.
+                    self.draining_disconnects = Default::default();
+                }
+                continue;
+            }
             match rx.try_recv() {
                 Ok((id, data)) => self.events(id, data),
                 Err(TryRecvError::Disconnected) => return Err(RecvError::Disconnected),
@@ -214,34 +227,44 @@ impl Router {
         Ok(())
     }
 
+    // A queued event may outlive a takeover. Compare buffer identity
+    // before acting on a slot that the new connection may already own.
+    fn owns_input(&self, id: ConnectionId, owner: &IncomingBuffer) -> bool {
+        self.ibufs
+            .get(id)
+            .is_some_and(|input| Arc::ptr_eq(owner, &input.buffer))
+    }
+
+    fn owns_output(&self, id: ConnectionId, owner: &OutgoingBuffer) -> bool {
+        self.obufs
+            .get(id)
+            .is_some_and(|out| Arc::ptr_eq(owner, &out.data_buffer))
+    }
+
     fn events(&mut self, id: ConnectionId, data: Event) {
         let span = tracing::error_span!("[>] incoming", connection_id = id);
         let _guard = span.enter();
 
         match data {
-            Event::Connect(registration) => self.handle_new_connection(
-                registration.connection,
-                registration.incoming,
-                registration.outgoing,
-            ),
+            Event::Connect(registration) => self.handle_new_connection(*registration),
             Event::NewMeter(tx) => self.handle_new_meter(tx),
             Event::NewAlert(tx) => self.handle_new_alert(tx),
-            Event::DeviceData => self.handle_device_payload(id),
-            Event::Disconnect(owner) => {
-                // A clean DISCONNECT or a takeover may already have freed this
-                // slot. Only the original registration owns this buffer.
-                if self
-                    .obufs
-                    .get(id)
-                    .is_some_and(|out| Arc::ptr_eq(&owner, &out.data_buffer))
-                {
-                    self.handle_disconnection(id, None);
-                }
+            Event::DeviceData(owner) if self.owns_input(id, &owner) => {
+                self.handle_device_payload(id)
             }
-            Event::Ready => self.scheduler.reschedule(id, ScheduleReason::Ready),
-            Event::Shadow(request) => {
+            Event::DisconnectBatch => {
+                self.draining_disconnects = self.disconnects.take_batch().into_iter()
+            }
+            Event::Disconnect(owner) if self.owns_output(id, &owner) => {
+                self.handle_disconnection(id, None)
+            }
+            Event::Ready(owner) if self.owns_output(id, &owner) => {
+                self.scheduler.reschedule(id, ScheduleReason::Ready)
+            }
+            Event::Shadow(request, owner) if self.owns_input(id, &owner) => {
                 retrieve_shadow(&mut self.datalog, &mut self.obufs[id], request)
             }
+            Event::DeviceData(_) | Event::Disconnect(_) | Event::Ready(_) | Event::Shadow(..) => {}
             Event::SendAlerts => {
                 self.send_alerts();
             }
@@ -269,42 +292,58 @@ impl Router {
         }
     }
 
-    fn handle_new_connection(
-        &mut self,
-        mut connection: Connection,
-        incoming: Incoming,
-        mut outgoing: Outgoing,
-    ) {
-        let client_id = outgoing.client_id.clone();
-        if let Err(err) = validate_clientid(&client_id) {
+    fn handle_new_connection(&mut self, registration: Registration) {
+        if registration.reply.is_cancelled() {
+            return;
+        }
+        let client_id = &registration.outgoing.client_id;
+        if let Err(err) = validate_clientid(client_id) {
             error!("Invalid client_id: {}", err);
             return;
-        };
+        }
 
         let span = tracing::info_span!("incoming_connect", client_id);
         let _guard = span.enter();
+        let previous = if cfg!(feature = "allow-duplicate-clientid") {
+            None
+        } else {
+            self.connection_map.get(client_id).copied()
+        };
+        if let Some(id) = previous {
+            info!(connection_id = id, "Duplicate client ID");
+        }
+        self.commit_registration(registration, previous);
+    }
 
-        if cfg!(not(feature = "allow-duplicate-clientid")) {
-            // Check if same client_id already exists and if so, replace it with this new connection
-            // ref: https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718032
-
-            let connection_id = self.connection_map.get(&client_id);
-            if let Some(connection_id) = connection_id {
-                error!(
-                    "Duplicate client_id, dropping previous connection with connection_id: {}",
-                    connection_id
-                );
-                self.handle_disconnection(*connection_id, None);
+    fn commit_registration(&mut self, registration: Registration, previous: Option<ConnectionId>) {
+        let Registration {
+            mut connection,
+            incoming,
+            mut outgoing,
+            reply,
+        } = registration;
+        // Validation and tracing can outlive the waiter. Check again at
+        // the last point where the old owner and its session are intact.
+        if reply.is_cancelled() {
+            return;
+        }
+        if let Some(id) = previous {
+            let old = &mut self.connections[id];
+            if let Some(takeover) = old.takeover.take() {
+                takeover.signal();
             }
+            let reason = old
+                .supports_server_disconnect
+                .then_some(DisconnectReasonCode::SessionTakenOver);
+            self.handle_disconnection(id, reason);
         }
 
         if self.connections.len() >= self.datalog.config.max_connections {
             error!("no space for new connection");
-            // let ack = ConnectionAck::Failure("No space for new connection".to_owned());
-            // let message = Notification::ConnectionAck(ack);
             return;
         }
 
+        let client_id = outgoing.client_id.clone();
         let now = Instant::now();
         if let Some(will) = self
             .pending_wills
@@ -375,30 +414,24 @@ impl Router {
                 .is_none()
         );
 
-        let ack = ConnAck {
+        self.router_meters.total_connections += 1;
+        if !reply.send(Accepted {
+            id: connection_id,
             session_present: previous_session,
-            code: ConnectReturnCode::Success,
-        };
-
-        let properties = ConnAckProperties {
-            topic_alias_max: Some(TOPIC_ALIAS_MAX),
-            ..Default::default()
-        };
-
-        let ackslog = self.ackslog.get_mut(connection_id).unwrap();
-        ackslog.connack(connection_id, ack, Some(properties));
-
-        if previous_session {
-            // The link consumes the first wakeup for CONNACK alone.
-            let outgoing = &mut self.obufs[connection_id];
-            ack_device_data(ackslog, outgoing);
-            outgoing.replay_pubrels();
+            cleanup: self.disconnects.clone(),
+        }) {
+            self.handle_disconnection(connection_id, None);
+            return;
         }
 
-        self.scheduler
-            .reschedule(connection_id, ScheduleReason::Init);
-
-        self.router_meters.total_connections += 1;
+        if previous_session {
+            self.obufs[connection_id].replay_pubrels();
+            self.scheduler
+                .reschedule(connection_id, ScheduleReason::Init);
+        } else {
+            // No subscription or replay work until the first client packet.
+            self.scheduler.trackers[connection_id].pause(PauseReason::Caughtup);
+        }
     }
 
     fn handle_new_meter(&mut self, tx: Sender<Vec<Meter>>) {
@@ -1579,6 +1612,742 @@ fn shared_filter(filter: &str) -> Option<&str> {
 
 fn topic_filter(filter: &str) -> &str {
     shared_filter(filter).unwrap_or(filter)
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use crate::{
+        local::{LinkBuilder, RemoteRegistration},
+        server::blocking::bounded as run_bounded,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    fn deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(10)
+    }
+
+    fn router() -> Router {
+        Router::new(
+            0,
+            RouterConfig {
+                max_connections: 1,
+                max_outgoing_packet_count: 16,
+                max_segment_count: 1,
+                max_segment_size: 1024,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[test]
+    fn takeover_at_capacity_invalidates_an_unread_registration_reply() {
+        run_bounded(|| {
+            let mut router = router();
+            let (tx, rx) = bounded(2);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut old =
+                Box::pin(LinkBuilder::new("client", tx.clone()).build_remote(true, deadline()));
+            let mut new = Box::pin(LinkBuilder::new("client", tx).build_remote(false, deadline()));
+            assert!(old.as_mut().poll(&mut cx).is_pending());
+            assert!(new.as_mut().poll(&mut cx).is_pending());
+            router.run_inner(&rx).unwrap();
+            assert!(matches!(old.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert!(matches!(new.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+            assert_eq!(router.connections.len(), 1);
+        });
+    }
+
+    #[test]
+    fn full_queue_orders_disconnect_before_a_later_registration() {
+        run_bounded(|| {
+            for v5 in [false, true] {
+                let mut router = router();
+                let (tx, rx) = bounded(1);
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut old =
+                    Box::pin(LinkBuilder::new("old", tx.clone()).build_remote(v5, deadline()));
+                assert!(old.as_mut().poll(&mut cx).is_pending());
+                router.run_inner(&rx).unwrap();
+                let Poll::Ready(Ok(link)) = old.as_mut().poll(&mut cx) else {
+                    panic!("expected initial registration");
+                };
+
+                tx.try_send((0, Event::SendAlerts)).unwrap();
+                drop(link);
+                // Simulate freeing one slot midway through a router batch.
+                // A later CONNECT must not overtake the blocked disconnect.
+                let (id, event) = rx.try_recv().unwrap();
+                router.events(id, event);
+                let mut new = Box::pin(LinkBuilder::new("next", tx).build_remote(v5, deadline()));
+                assert!(new.as_mut().poll(&mut cx).is_pending());
+                router.run_inner(&rx).unwrap();
+                let Poll::Ready(Ok(RemoteRegistration { rx: receiver, .. })) =
+                    new.as_mut().poll(&mut cx)
+                else {
+                    panic!("replacement was rejected at capacity");
+                };
+                assert_eq!(router.connection_map["next"], receiver.id());
+                drop(receiver);
+                // The blocked send must not keep the router alive on shutdown.
+                assert!(router.run_inner(&rx).is_err());
+                assert!(router.connections.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn a_disconnect_burst_uses_one_waiter_and_yields_between_router_batches() {
+        run_bounded(|| {
+            for v5 in [false, true] {
+                let mut router = router();
+                let (tx, rx) = bounded(1);
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut old =
+                    Box::pin(LinkBuilder::new("old", tx.clone()).build_remote(v5, deadline()));
+                assert!(old.as_mut().poll(&mut cx).is_pending());
+                router.run_inner(&rx).unwrap();
+                let Poll::Ready(Ok(link)) = old.as_mut().poll(&mut cx) else {
+                    panic!("expected initial registration");
+                };
+
+                // Many obsolete owners followed by the actual owner of the slot.
+                tx.try_send((0, Event::SendAlerts)).unwrap();
+                let stale = OutgoingBuffer::default();
+                let senders = tx.sender_count();
+                for _ in 0..16_000 {
+                    router.disconnects.submit(&tx, link.rx.id(), &stale);
+                }
+                assert_eq!(tx.sender_count(), senders + 1);
+                drop(link);
+                let mut new = Box::pin(LinkBuilder::new("next", tx).build_remote(v5, deadline()));
+                assert!(new.as_mut().poll(&mut cx).is_pending());
+                router.run_inner(&rx).unwrap();
+                assert!(router.connection_map.contains_key("old"));
+                assert!(new.as_mut().poll(&mut cx).is_pending());
+
+                while router.draining_disconnects.len() != 0 {
+                    router.run_inner(&rx).unwrap();
+                }
+                assert!(matches!(new.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+                assert!(router.run_inner(&rx).is_err());
+                assert!(router.connections.is_empty());
+            }
+        });
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[test]
+    fn takeover_invalidates_a_delayed_synchronous_reply() {
+        use crate::{local::LinkError, router::Reply};
+        run_bounded(|| {
+            let mut router = router();
+            let (tx, rx) = bounded(2);
+            let first = tx.clone();
+            let worker = thread::spawn(move || LinkBuilder::new("client", first).build());
+            let (id, Event::Connect(mut request)) = rx.recv().unwrap() else {
+                panic!("expected registration");
+            };
+            // Hold the real acceptance until the second link owns the slot.
+            let (gate, accepted) = bounded(1);
+            let Reply::Local(reply) = std::mem::replace(&mut request.reply, Reply::Local(gate))
+            else {
+                panic!("expected a local reply");
+            };
+            router.events(id, Event::Connect(request));
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut replacement =
+                Box::pin(LinkBuilder::new("client", tx).build_remote(false, deadline()));
+            assert!(replacement.as_mut().poll(&mut cx).is_pending());
+            router.run_inner(&rx).unwrap();
+            reply.send(accepted.try_recv().unwrap()).unwrap();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(LinkError::Recv(RecvError::Disconnected))
+            ));
+            assert!(matches!(
+                replacement.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(_))
+            ));
+        });
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_clean_registration_preserves_the_owner_and_session() {
+        for v5 in [false, true] {
+            let mut router = router();
+            let (tx, rx) = bounded(1);
+            let mut cx = Context::from_waker(Waker::noop());
+            let persistent = || {
+                LinkBuilder::new("client", tx.clone())
+                    .clean_session(false)
+                    .build_remote(v5, deadline())
+            };
+            let mut active = Box::pin(persistent());
+            assert!(active.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rx.len(), 1);
+            router.run_inner(&rx).unwrap();
+            let Poll::Ready(Ok(old)) = active.as_mut().poll(&mut cx) else {
+                panic!("expected initial registration");
+            };
+            let id = old.rx.id();
+            let owner = router.obufs[id].buffer();
+
+            // Simulate cancellation or expiry after duplicate-ID lookup.
+            for cancel in [true, false] {
+                let mut clean = Box::pin(
+                    LinkBuilder::new("client", tx.clone())
+                        .clean_session(true)
+                        .build_remote(v5, deadline()),
+                );
+                assert!(clean.as_mut().poll(&mut cx).is_pending());
+                let (_, Event::Connect(request)) = rx.try_recv().unwrap() else {
+                    panic!("expected registration");
+                };
+                assert!(!request.reply.is_cancelled());
+                let previous = router
+                    .connection_map
+                    .get(&request.outgoing.client_id)
+                    .copied();
+                assert_eq!(previous, Some(id));
+                if cancel {
+                    drop(clean);
+                } else {
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                }
+                router.commit_registration(*request, previous);
+                assert!(router.owns_output(id, &owner));
+                assert!(!old.takeover.has_started());
+                assert!(
+                    std::pin::pin!(old.takeover.wait())
+                        .poll(&mut cx)
+                        .is_pending()
+                );
+            }
+
+            drop(old);
+            assert_eq!(rx.len(), 1);
+            router.run_inner(&rx).unwrap();
+            let mut resume = Box::pin(persistent());
+            assert!(resume.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rx.len(), 1);
+            router.run_inner(&rx).unwrap();
+            let Poll::Ready(Ok(resumed)) = resume.as_mut().poll(&mut cx) else {
+                panic!("expected resumption");
+            };
+            assert!(resumed.ack.session_present);
+        }
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    async fn connected_link<P: protocol::Protocol>(
+        protocol: P,
+        (socket, mut peer): (
+            impl crate::link::network::N + 'static,
+            tokio::io::DuplexStream,
+        ),
+        router: &mut Router,
+        tx: &Sender<(ConnectionId, Event)>,
+        rx: &Receiver<(ConnectionId, Event)>,
+    ) -> (crate::link::remote::RemoteLink<P>, tokio::io::DuplexStream) {
+        use crate::link::{network::Network, remote::RemoteLink};
+        use tokio::io::AsyncReadExt;
+        let network = Network::new(Box::new(socket), 1024, 16, protocol);
+        let connect = protocol::Connect {
+            keep_alive: 30,
+            client_id: "client".into(),
+            clean_session: true,
+        };
+        let packet = Packet::Connect(connect, None, None, None, None);
+        let mut setup = Box::pin(RemoteLink::new(
+            tx.clone(),
+            None,
+            network,
+            packet,
+            false,
+            None,
+            deadline(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(rx.len(), 1);
+        router.run_inner(rx).unwrap();
+        let (link, ()) = tokio::join!(setup, async {
+            assert_eq!(peer.read_u8().await.unwrap(), 0x20);
+            let len = peer.read_u8().await.unwrap();
+            peer.read_exact(&mut vec![0; len as usize]).await.unwrap();
+        });
+        (link.unwrap(), peer)
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[tokio::test(start_paused = true)]
+    async fn takeover_drains_disconnect_when_a_pending_read_returns_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn check(protocol: impl protocol::Protocol) {
+            let v5 = protocol.supports_server_disconnect();
+            let mut router = router();
+            let (tx, rx) = bounded(2);
+            let (link, mut peer) =
+                connected_link(protocol, tokio::io::duplex(128), &mut router, &tx, &rx).await;
+            let mut old = Box::pin(link.start());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(old.as_mut().poll(&mut cx).is_pending());
+
+            let mut replacement =
+                Box::pin(LinkBuilder::new("client", tx).build_remote(!v5, deadline()));
+            assert!(replacement.as_mut().poll(&mut cx).is_pending());
+            let (id, connect) = rx.try_recv().unwrap();
+
+            // Pause takeover between signalling the old task and queuing
+            // DISCONNECT so EOF is the only ready branch of its inner select.
+            let owner = router.connection_map["client"];
+            router.connections[owner].takeover.take().unwrap().signal();
+            peer.shutdown().await.unwrap();
+            if v5 {
+                assert!(old.as_mut().poll(&mut cx).is_pending());
+            }
+            router.events(id, connect);
+            let _new = replacement.await.unwrap();
+            old.await.unwrap();
+
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            if v5 {
+                assert_eq!(received, [0xe0, 1, 0x8e]);
+            } else {
+                assert!(received.is_empty());
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            check(protocol::v4::V4).await;
+            check(protocol::v5::V5).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[tokio::test(start_paused = true)]
+    async fn takeover_during_poll_read_sends_disconnect_before_closing_on_eof() {
+        use parking_lot::Mutex;
+        use std::pin::Pin;
+        use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+        struct ReplaceOnRead {
+            router: Arc<Mutex<Option<Router>>>,
+            events: Receiver<(ConnectionId, Event)>,
+        }
+
+        impl AsyncRead for ReplaceOnRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                // Commit the replacement and return EOF without giving the
+                // outer select a chance to poll the takeover signal again.
+                let (id, connect) = self.events.try_recv().unwrap();
+                self.router.lock().as_mut().unwrap().events(id, connect);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        async fn check(protocol: impl protocol::Protocol) {
+            let v5 = protocol.supports_server_disconnect();
+            let (tx, rx) = bounded(2);
+            let mut router = router();
+            let shared = Arc::new(Mutex::new(None));
+            let reader = ReplaceOnRead {
+                router: shared.clone(),
+                events: rx.clone(),
+            };
+            let (socket, peer) = tokio::io::duplex(128);
+            let socket = tokio::io::join(reader, socket);
+            let (link, mut peer) =
+                connected_link(protocol, (socket, peer), &mut router, &tx, &rx).await;
+            *shared.lock() = Some(router);
+
+            let mut replacement =
+                Box::pin(LinkBuilder::new("client", tx).build_remote(!v5, deadline()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(replacement.as_mut().poll(&mut cx).is_pending());
+            let result = link.start().await;
+            let _new = replacement.await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            if v5 {
+                assert_eq!(received, [0xe0, 1, 0x8e]);
+            } else {
+                assert!(received.is_empty());
+            }
+            result.unwrap();
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            check(protocol::v5::V5).await;
+            check(protocol::v4::V4).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[tokio::test(start_paused = true)]
+    async fn takeover_bypasses_blocked_router_sends_without_interrupting_a_frame() {
+        use crate::router::Ack;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Copy)]
+        enum Blocked {
+            Notify,
+            Wake,
+            PartialWriteBeforeWake,
+        }
+
+        async fn check(protocol: impl protocol::Protocol, blocked: Blocked) {
+            let v5 = protocol.supports_server_disconnect();
+            let partial = matches!(blocked, Blocked::PartialWriteBeforeWake);
+            let mut router = router();
+            let (tx, rx) = bounded(1);
+            let (link, mut peer) = connected_link(
+                protocol,
+                tokio::io::duplex(if partial { 1 } else { 128 }),
+                &mut router,
+                &tx,
+                &rx,
+            )
+            .await;
+            let mut old = Box::pin(link.start());
+            let mut cx = Context::from_waker(Waker::noop());
+
+            // The router is handling CONNECT when another event fills the queue.
+            let mut replacement =
+                Box::pin(LinkBuilder::new("client", tx.clone()).build_remote(!v5, deadline()));
+            assert!(replacement.as_mut().poll(&mut cx).is_pending());
+            let (id, connect) = rx.try_recv().unwrap();
+            tx.try_send((0, Event::SendAlerts)).unwrap();
+            match blocked {
+                Blocked::Notify => peer.write_all(&[0xc0, 0]).await.unwrap(),
+                Blocked::Wake | Blocked::PartialWriteBeforeWake => {
+                    let outgoing = &mut router.obufs[router.connection_map["client"]];
+                    outgoing.push_notification(Notification::DeviceAck(Ack::PingResp(PingResp)));
+                    outgoing.push_notification(Notification::Unschedule);
+                    outgoing.handle.try_send(()).unwrap();
+                }
+            }
+            assert!(old.as_mut().poll(&mut cx).is_pending());
+            router.events(id, connect);
+            let Poll::Ready(Ok(new)) = replacement.as_mut().poll(&mut cx) else {
+                panic!("expected takeover");
+            };
+            assert_eq!(router.connection_map["client"], new.rx.id());
+
+            // Keep the router queue full. Only the socket can make progress.
+            let mut received = Vec::new();
+            let (result, read) = tokio::join!(old, peer.read_to_end(&mut received));
+            result.unwrap();
+            read.unwrap();
+            let mut expected = match blocked {
+                Blocked::Notify => vec![],
+                Blocked::PartialWriteBeforeWake if !v5 => vec![0xd0],
+                _ => vec![0xd0, 0],
+            };
+            if v5 {
+                expected.extend([0xe0, 1, 0x8e]);
+            }
+            assert_eq!(received, expected);
+            assert!(matches!(rx.try_recv(), Ok((_, Event::SendAlerts))));
+            assert!(rx.is_empty(), "obsolete send survived takeover");
+        }
+
+        for blocked in [
+            Blocked::Notify,
+            Blocked::Wake,
+            Blocked::PartialWriteBeforeWake,
+        ] {
+            tokio::time::timeout(Duration::from_millis(500), async {
+                check(protocol::v4::V4, blocked).await;
+                check(protocol::v5::V5, blocked).await;
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[cfg(not(feature = "allow-duplicate-clientid"))]
+    #[tokio::test(start_paused = true)]
+    async fn takeover_closes_a_backpressured_link_even_during_an_earlier_write() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            time::timeout,
+        };
+
+        async fn check(protocol: impl protocol::Protocol, earlier_write: bool) {
+            let v5 = protocol.supports_server_disconnect();
+            let mut router = router();
+            let (tx, rx) = bounded(4);
+            let (link, mut peer) =
+                connected_link(protocol, tokio::io::duplex(1), &mut router, &tx, &rx).await;
+            let mut old = Box::pin(link.start());
+            let mut cx = Context::from_waker(Waker::noop());
+            if earlier_write {
+                // The one-byte socket will hold only the PINGRESP header.
+                for byte in [0xc0, 0] {
+                    peer.write_u8(byte).await.unwrap();
+                    assert!(old.as_mut().poll(&mut cx).is_pending());
+                }
+                assert_eq!(rx.len(), 1);
+                router.run_inner(&rx).unwrap();
+                assert!(old.as_mut().poll(&mut cx).is_pending());
+            }
+            let mut replacement =
+                Box::pin(LinkBuilder::new("client", tx).build_remote(!v5, deadline()));
+            assert!(replacement.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rx.len(), 1);
+            router.run_inner(&rx).unwrap();
+            let Poll::Ready(Ok(new)) = replacement.as_mut().poll(&mut cx) else {
+                panic!("takeover must not wait for the old socket");
+            };
+            assert_eq!(router.connection_map["client"], new.rx.id());
+            if v5 {
+                assert!(old.as_mut().poll(&mut cx).is_pending());
+                timeout(Duration::from_secs(2), old).await.unwrap().unwrap();
+            } else {
+                assert!(matches!(old.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            }
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            if earlier_write {
+                assert_eq!(received, [0xd0]);
+            } else if v5 {
+                assert_eq!(received, [0xe0]);
+            } else {
+                assert!(received.is_empty());
+            }
+            assert!(
+                rx.is_empty(),
+                "stale link must not disconnect the replacement"
+            );
+        }
+
+        for earlier_write in [false, true] {
+            timeout(Duration::from_secs(5), async {
+                check(protocol::v4::V4, earlier_write).await;
+                check(protocol::v5::V5, earlier_write).await;
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_setup_cannot_register_or_complete_connack() {
+        use crate::link::{
+            network::Network,
+            remote::{Error, RemoteLink},
+        };
+        use tokio::{
+            io::AsyncReadExt,
+            time::{advance, timeout, timeout_at},
+        };
+
+        #[derive(Clone, Copy)]
+        enum ExpireAt {
+            BeforeRegistration,
+            ReadyReply,
+            PartialWrite,
+        }
+
+        async fn check(protocol: impl protocol::Protocol, stage: ExpireAt) {
+            let capacity = if matches!(stage, ExpireAt::PartialWrite) {
+                1
+            } else {
+                256
+            };
+            let mut router = router();
+            let (tx, rx) = bounded(1);
+            let (socket, mut peer) = tokio::io::duplex(capacity);
+            let network = Network::new(Box::new(socket), 1024, 16, protocol);
+            let connect = protocol::Connect {
+                keep_alive: 30,
+                client_id: "late".into(),
+                clean_session: true,
+            };
+            let packet = Packet::Connect(connect, None, None, None, None);
+            let deadline = deadline();
+            let link = RemoteLink::new(tx.clone(), None, network, packet, false, None, deadline);
+            let mut setup = Box::pin(timeout_at(deadline, link));
+            let mut cx = Context::from_waker(Waker::noop());
+            if !matches!(stage, ExpireAt::BeforeRegistration) {
+                assert!(setup.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(rx.len(), 1);
+                router.run_inner(&rx).unwrap();
+                assert_eq!(router.connections.len(), 1);
+            }
+            if matches!(stage, ExpireAt::PartialWrite) {
+                // Let just the packet type through, then free write capacity.
+                assert!(setup.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(peer.read_u8().await.unwrap(), 0x20);
+            }
+
+            // The setup future and its timer are ready on the same poll.
+            advance(Duration::from_secs(11)).await;
+            assert!(matches!(
+                setup.await,
+                Ok(Err(Error::Network(
+                    crate::link::network::Error::SetupTimeout
+                )))
+            ));
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            if matches!(stage, ExpireAt::BeforeRegistration) {
+                assert!(rx.is_empty());
+            } else {
+                assert_eq!(rx.len(), 1);
+                router.run_inner(&rx).unwrap();
+            }
+            assert!(router.connections.is_empty());
+        }
+        for stage in [
+            ExpireAt::BeforeRegistration,
+            ExpireAt::ReadyReply,
+            ExpireAt::PartialWrite,
+        ] {
+            timeout(Duration::from_secs(30), async {
+                check(protocol::v4::V4, stage).await;
+                check(protocol::v5::V5, stage).await;
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_registration_cannot_take_over_after_its_deadline() {
+        for v5 in [false, true] {
+            let mut router = router();
+            let (tx, rx) = bounded(2);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut active =
+                Box::pin(LinkBuilder::new("client", tx.clone()).build_remote(v5, deadline()));
+            assert!(active.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rx.len(), 1);
+            router.run_inner(&rx).unwrap();
+            let Poll::Ready(Ok(RemoteRegistration { rx: receiver, .. })) =
+                active.as_mut().poll(&mut cx)
+            else {
+                panic!("expected initial registration");
+            };
+            let owner = router.obufs[receiver.id()].buffer();
+            let mut late =
+                Box::pin(LinkBuilder::new("client", tx.clone()).build_remote(v5, deadline()));
+            assert!(late.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rx.len(), 1);
+            tokio::time::advance(Duration::from_secs(10)).await;
+            router.run_inner(&rx).unwrap();
+            assert!(matches!(late.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert!(router.owns_output(receiver.id(), &owner));
+        }
+    }
+
+    // Poll the link and router independently to cancel at exact handoff points.
+    #[test]
+    fn cancellation_before_and_after_acceptance_releases_capacity_with_a_full_queue() {
+        run_bounded(|| {
+            let mut router = router();
+            let (tx, rx) = bounded(1);
+            let mut cx = Context::from_waker(Waker::noop());
+
+            let mut before =
+                Box::pin(LinkBuilder::new("first", tx.clone()).build_remote(false, deadline()));
+            assert!(before.as_mut().poll(&mut cx).is_pending());
+            drop(before);
+            router.run_inner(&rx).unwrap();
+            assert!(router.connections.is_empty());
+
+            let mut after =
+                Box::pin(LinkBuilder::new("second", tx.clone()).build_remote(true, deadline()));
+            assert!(after.as_mut().poll(&mut cx).is_pending());
+            router.run_inner(&rx).unwrap();
+            assert_eq!(router.connections.len(), 1);
+            tx.try_send((0, Event::SendAlerts)).unwrap();
+            drop(after);
+            router.run_inner(&rx).unwrap();
+            assert!(router.connections.is_empty());
+            assert_eq!(router.router_meters.total_connections, 0);
+        });
+    }
+
+    #[test]
+    fn cleanup_when_full_preserves_the_last_batch_and_ignores_old_wakeups() {
+        run_bounded(|| {
+            let mut router = router();
+            let (tx, rx) = bounded(1);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut request = Box::pin(
+                LinkBuilder::new("first", tx.clone())
+                    .clean_session(false)
+                    .build_remote(true, deadline()),
+            );
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            router.run_inner(&rx).unwrap();
+            let Poll::Ready(Ok(RemoteRegistration {
+                tx: old,
+                rx: receiver,
+                ..
+            })) = request.as_mut().poll(&mut cx)
+            else {
+                panic!("expected an accepted link");
+            };
+            let id = receiver.id();
+            let input = router.ibufs[id].buffer();
+            let output = router.obufs[id].buffer();
+            // A final DISCONNECT shortens session expiry. Dropping a full link
+            // must not bypass this queued packet and save the old session.
+            old.buffer().push_back(Packet::Disconnect(
+                Disconnect {
+                    reason_code: DisconnectReasonCode::NormalDisconnection,
+                },
+                Some(protocol::DisconnectProperties {
+                    session_expiry_interval: Some(0),
+                    reason_string: None,
+                    user_properties: Vec::new(),
+                    server_reference: None,
+                }),
+            ));
+            tx.try_send((id, Event::DeviceData(input.clone()))).unwrap();
+            drop(receiver);
+            router.run_inner(&rx).unwrap();
+            assert!(router.connections.is_empty());
+            assert!(
+                router
+                    .graveyard
+                    .get("first")
+                    .unwrap()
+                    .session_state
+                    .is_none()
+            );
+
+            let mut replacement =
+                Box::pin(LinkBuilder::new("next", tx).build_remote(false, deadline()));
+            assert!(replacement.as_mut().poll(&mut cx).is_pending());
+            router.run_inner(&rx).unwrap();
+            assert_eq!(router.connection_map["next"], id);
+            router.ibufs[id]
+                .buffer
+                .lock()
+                .push_back(Packet::PingReq(protocol::PingReq));
+            router.events(id, Event::DeviceData(input));
+            router.events(id, Event::Ready(output.clone()));
+            router.events(id, Event::Disconnect(output));
+            assert_eq!(router.ibufs[id].buffer.lock().len(), 1);
+            assert!(router.scheduler.readyqueue.is_empty());
+        });
+    }
 }
 
 // #[cfg(test)]

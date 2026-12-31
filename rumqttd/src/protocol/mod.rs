@@ -654,6 +654,11 @@ pub enum Error {
 }
 
 pub trait Protocol {
+    /// MQTT 5 permits the server to send DISCONNECT on session takeover.
+    fn supports_server_disconnect(&self) -> bool {
+        false
+    }
+
     /// Session lifetime in seconds when CONNECT omits Session Expiry Interval.
     /// MQTT 3.1.1 ties persistence to Clean Session.
     fn default_session_expiry_interval(&self, clean: bool) -> u32 {

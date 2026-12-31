@@ -358,6 +358,10 @@ fn read_u32(stream: &mut Bytes) -> Result<u32, Error> {
 pub struct V5;
 
 impl Protocol for V5 {
+    fn supports_server_disconnect(&self) -> bool {
+        true
+    }
+
     fn default_session_expiry_interval(&self, _clean: bool) -> u32 {
         0
     }

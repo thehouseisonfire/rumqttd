@@ -240,8 +240,13 @@ async fn tls_publisher_reaches_websocket_subscriber() {
         certpath: certpath.to_str().unwrap().into(),
         keypath: keypath.to_str().unwrap().into(),
     };
-    timeout(LIMIT, async {
+    // Complete before the stalled transports' three-second deadline.
+    timeout(Duration::from_secs(2), async {
         let addr = listeners::start_with(LinkType::Websocket, Some(tls)).await;
+        // Leave both transports in their initial handshake. Subsequent
+        // clients must still be served by the same listeners.
+        let _slow_ws = tokio::net::TcpStream::connect(addr.v4).await.unwrap();
+        let _slow_tls = tokio::net::TcpStream::connect(addr.v5).await.unwrap();
         let ws = v4::Broker::websocket(format!("ws://{}/mqtt", addr.v4)).unwrap();
         let mut rx = V4::connect(v4::MqttOptions::new("ws", ws), false).await;
         rx.subscribe(TOPIC, ExactlyOnce).await;

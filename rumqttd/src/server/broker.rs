@@ -37,6 +37,7 @@ use crate::router::{Event, Router};
 use crate::{Config, ConnectionId, ServerSettings};
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::error::Elapsed;
 use tokio::{task, time};
 
@@ -151,9 +152,9 @@ impl Broker {
         ] {
             for settings in servers.iter().flat_map(HashMap::values) {
                 validate_thread_name(&settings.name)?;
-                validate_listener(settings)?;
+                let transport = prepare_listener(settings)?;
                 let listener = bind(&settings.name, settings.listen)?;
-                listeners.push((listener, settings, kind));
+                listeners.push((listener, settings, kind, transport));
             }
         }
         if listeners.is_empty() {
@@ -196,7 +197,7 @@ impl Broker {
             })?;
         }
 
-        for (listener, settings, kind) in listeners {
+        for (listener, settings, kind, transport) in listeners {
             let router_tx = self.router_tx.clone();
             let server = settings.clone();
             workers.spawn(&settings.name, move || {
@@ -206,18 +207,18 @@ impl Broker {
                     match kind {
                         ListenerKind::V4 => {
                             Server::new(server, router_tx, V4)
-                                .serve_inner(listener, addr, LinkType::Remote)
+                                .serve_inner(listener, addr, LinkType::Remote, transport)
                                 .await
                         }
                         ListenerKind::V5 => {
                             Server::new(server, router_tx, V5)
-                                .serve_inner(listener, addr, LinkType::Remote)
+                                .serve_inner(listener, addr, LinkType::Remote, transport)
                                 .await
                         }
                         #[cfg(feature = "websocket")]
                         ListenerKind::Websocket => {
                             Server::new(server, router_tx, V4)
-                                .serve_inner(listener, addr, LinkType::Websocket)
+                                .serve_inner(listener, addr, LinkType::Websocket, transport)
                                 .await
                         }
                     }
@@ -246,7 +247,68 @@ fn validate_thread_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_listener(settings: &ServerSettings) -> Result<(), Error> {
+struct Transport {
+    #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
+    tls: Option<TLSAcceptor>,
+}
+
+impl Transport {
+    async fn accept(
+        &self,
+        socket: TcpStream,
+        kind: LinkType,
+        deadline: time::Instant,
+    ) -> Result<(Option<String>, Box<dyn N>), Error> {
+        #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
+        let (tenant, stream): (_, Box<dyn N>) = match &self.tls {
+            Some(tls) => handshake(deadline, tls.accept(socket)).await??,
+            None => (None, Box::new(socket)),
+        };
+        #[cfg(not(any(feature = "use-rustls", feature = "use-native-tls")))]
+        let (tenant, stream): (_, Box<dyn N>) = (None, Box::new(socket));
+
+        match kind {
+            LinkType::Remote => {
+                network::check_setup_deadline(deadline).map_err(remote::Error::from)?;
+                Ok((tenant, stream))
+            }
+            #[cfg(feature = "websocket")]
+            LinkType::Websocket => Ok((tenant, Self::websocket(stream, deadline).await?)),
+        }
+    }
+
+    #[cfg(feature = "websocket")]
+    async fn websocket(stream: Box<dyn N>, deadline: time::Instant) -> Result<Box<dyn N>, Error> {
+        let ws = handshake(deadline, accept_hdr_async(stream, WSCallback))
+            .await?
+            .map_err(|e| Error::Accept(e.to_string()))?;
+        Ok(Box::new(WsStream::new(ws)))
+    }
+}
+
+// timeout_at wakes a stalled setup, but polls it before checking the timer.
+// Guard each negotiation separately so a late TLS completion cannot start
+// a WebSocket upgrade, even when both would finish in the same poll.
+#[cfg(any(
+    feature = "use-rustls",
+    feature = "use-native-tls",
+    feature = "websocket"
+))]
+async fn handshake<F: Future>(
+    deadline: time::Instant,
+    operation: F,
+) -> Result<F::Output, remote::Error> {
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        network::check_setup_deadline(deadline)?;
+        let output = std::task::ready!(operation.as_mut().poll(cx));
+        network::check_setup_deadline(deadline)?;
+        std::task::Poll::Ready(Ok(output))
+    })
+    .await
+}
+
+fn prepare_listener(settings: &ServerSettings) -> Result<Transport, Error> {
     let limits = &settings.connections;
     if limits.connection_timeout_ms == 0
         || limits.max_inflight_count == 0
@@ -257,16 +319,17 @@ fn validate_listener(settings: &ServerSettings) -> Result<(), Error> {
             settings.name
         )));
     }
-    if let Some(_tls) = &settings.tls {
-        #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
-        TLSAcceptor::new(_tls)?;
-        #[cfg(not(any(feature = "use-rustls", feature = "use-native-tls")))]
+    #[cfg(not(any(feature = "use-rustls", feature = "use-native-tls")))]
+    if settings.tls.is_some() {
         return Err(Error::Config(format!(
             "{}: TLS support is disabled",
             settings.name
         )));
     }
-    Ok(())
+    Ok(Transport {
+        #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
+        tls: settings.tls.as_ref().map(TLSAcceptor::new).transpose()?,
+    })
 }
 
 fn bind(
@@ -305,20 +368,6 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
         }
     }
 
-    // Depending on TLS or not create a new Network
-    async fn tls_accept(&self, stream: TcpStream) -> Result<(Box<dyn N>, Option<String>), Error> {
-        #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
-        match &self.config.tls {
-            Some(c) => {
-                let (tenant_id, network) = TLSAcceptor::new(c)?.accept(stream).await?;
-                Ok((network, tenant_id))
-            }
-            None => Ok((Box::new(stream), None)),
-        }
-        #[cfg(not(any(feature = "use-rustls", feature = "use-native-tls")))]
-        Ok((Box::new(stream), None))
-    }
-
     pub async fn start(&mut self, link_type: LinkType) -> Result<(), Error> {
         let listener = TcpListener::bind(self.config.listen).await?;
         self.serve(listener, link_type).await
@@ -329,9 +378,11 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
     /// The listener determines the address. Dropping the future stops accepting
     /// connections. Existing connections run in their own tasks.
     pub async fn serve(&mut self, listener: TcpListener, link_type: LinkType) -> Result<(), Error> {
-        validate_listener(&self.config)?;
+        let transport = prepare_listener(&self.config)?;
         let addr = listener.local_addr()?;
-        Ok(self.serve_inner(listener, addr, link_type).await?)
+        Ok(self
+            .serve_inner(listener, addr, link_type, transport)
+            .await?)
     }
 
     async fn serve_inner(
@@ -339,77 +390,70 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
         listener: TcpListener,
         addr: std::net::SocketAddr,
         link_type: LinkType,
+        transport: Transport,
     ) -> io::Result<()> {
         let delay = Duration::from_millis(self.config.next_connection_delay_ms);
-        let mut count: usize = 0;
-
         let config = Arc::new(self.config.connections.clone());
-        info!(
-            config = self.config.name,
-            listen_addr = %addr,
-            "Listening for remote connections",
-        );
+        let timeout = Duration::from_millis(config.connection_timeout_ms.into());
+        let transport = Arc::new(transport);
+        let setups = Arc::new(Semaphore::new(MAX_PENDING_CONNECTIONS));
+        let mut count = 0usize;
+        info!(config = self.config.name, listen_addr = %addr, "Listening for remote connections");
+
         loop {
-            // Await new network connection.
-            let (stream, addr) = match listener.accept().await {
-                Ok((s, r)) => (s, r),
+            // Apply backpressure before accepting sockets. The router still
+            // decides session capacity after resolving client ID takeover.
+            let permit = setups
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("listener owns the semaphore");
+            let (stream, peer) = match listener.accept().await {
+                Ok(socket) => socket,
                 Err(e) => {
                     error!(error=?e, "Unable to accept socket.");
                     continue;
                 }
             };
-
-            let (network, tenant_id) = match self.tls_accept(stream).await {
-                Ok(o) => o,
-                Err(e) => {
-                    error!(error=?e, "Tls accept error");
-                    continue;
+            let deadline = time::Instant::now() + timeout;
+            let transport = transport.clone();
+            let config = config.clone();
+            let router = self.router_tx.clone();
+            let protocol = self.protocol.clone();
+            let span = tracing::error_span!("remote_link", %peer,
+                tenant_id = field::Empty, client_id = field::Empty, connection_id = field::Empty);
+            task::spawn(
+                async move {
+                    let setup = connect(
+                        stream, link_type, transport, config, router, protocol, deadline,
+                    );
+                    let result = time::timeout_at(deadline, setup).await;
+                    drop(permit);
+                    match result {
+                        Ok(Ok(link)) => remote(link).await,
+                        Ok(Err(e)) => error!(error=?e, "Connection setup failed"),
+                        Err(_) => warn!("Connection setup timed out"),
+                    }
                 }
-            };
-
-            info!(
-                name=?self.config.name, ?addr, count, tenant=?tenant_id, "accept"
+                .instrument(span),
             );
 
-            let config = config.clone();
-            let router_tx = self.router_tx.clone();
-            count += 1;
-
-            let protocol = self.protocol.clone();
-            match link_type {
-                #[cfg(feature = "websocket")]
-                LinkType::Websocket => {
-                    let stream = match accept_hdr_async(network, WSCallback).await {
-                        Ok(s) => Box::new(WsStream::new(s)),
-                        Err(e) => {
-                            error!(error=?e, "Websocket failed handshake");
-                            continue;
-                        }
-                    };
-                    task::spawn(
-                        remote(config, tenant_id.clone(), router_tx, stream, protocol).instrument(
-                            tracing::info_span!(
-                                "websocket_link",
-                                client_id = field::Empty,
-                                connection_id = field::Empty
-                            ),
-                        ),
-                    )
-                }
-                LinkType::Remote => task::spawn(
-                    remote(config, tenant_id.clone(), router_tx, network, protocol).instrument(
-                        tracing::error_span!(
-                            "remote_link",
-                            ?tenant_id,
-                            client_id = field::Empty,
-                            connection_id = field::Empty,
-                        ),
-                    ),
-                ),
-            };
-
-            time::sleep(delay).await;
+            count = count.wrapping_add(1);
+            pace_accepts(delay, count).await;
         }
+    }
+}
+
+// Bound incomplete setups independently of long-lived connections. Give
+// established traffic a chance to run even while the backlog stays ready.
+const MAX_PENDING_CONNECTIONS: usize = 64;
+const ACCEPT_BATCH: usize = 8;
+
+async fn pace_accepts(delay: Duration, count: usize) {
+    if !delay.is_zero() {
+        time::sleep(delay).await;
+    } else if count.is_multiple_of(ACCEPT_BATCH) {
+        task::yield_now().await;
     }
 }
 
@@ -431,18 +475,19 @@ impl Callback for WSCallback {
     }
 }
 
-/// A new network connection should wait for a mqtt connect packet. This should be handled
-/// asynchronously to avoid blocking other new connections while this connection is
-/// waiting for mqtt connect packet. Also this honours connection wait time as per config to prevent
-/// denial of service attacks (rogue clients which only establish network connections without
-/// sending a mqtt connection packet to make the server reach its concurrent connection limit).
-async fn remote<P: Protocol>(
+async fn connect<P: Protocol>(
+    stream: TcpStream,
+    kind: LinkType,
+    transport: Arc<Transport>,
     config: Arc<ConnectionSettings>,
-    tenant_id: Option<String>,
     router_tx: Sender<(ConnectionId, Event)>,
-    stream: Box<dyn N>,
     protocol: P,
-) {
+    deadline: time::Instant,
+) -> Result<RemoteLink<P>, Error> {
+    let (tenant_id, stream) = transport.accept(stream, kind, deadline).await?;
+    if let Some(tenant) = &tenant_id {
+        tracing::Span::current().record("tenant_id", tenant);
+    }
     let mut network = Network::new(
         stream,
         config.max_payload_size,
@@ -452,13 +497,7 @@ async fn remote<P: Protocol>(
 
     let dynamic_filters = config.dynamic_filters;
 
-    let connect_packet = match mqtt_connect(config, &mut network).await {
-        Ok(p) => p,
-        Err(e) => {
-            error!(error=?e, "Error while handling MQTT connect packet");
-            return;
-        }
-    };
+    let connect_packet = mqtt_connect(config, &mut network, deadline).await?;
 
     let Packet::Connect(connect, ..) = &connect_packet else {
         unreachable!()
@@ -468,23 +507,19 @@ async fn remote<P: Protocol>(
         .is_empty()
         .then(|| format!("rumqtt-{}", Uuid::new_v4().simple()));
 
-    let mut link = match RemoteLink::new(
+    Ok(RemoteLink::new(
         router_tx,
         tenant_id,
         network,
         connect_packet,
         dynamic_filters,
         assigned_client_id,
+        deadline,
     )
-    .await
-    {
-        Ok(l) => l,
-        Err(e) => {
-            error!(error=?e, "Remote link error");
-            return;
-        }
-    };
+    .await?)
+}
 
+async fn remote<P: Protocol>(link: RemoteLink<P>) {
     match link.start().await {
         Ok(()) => info!("disconnected"),
         Err(remote::Error::Link(e)) => error!(error=?e, "router-drop"),
@@ -539,6 +574,128 @@ interval = 1
             .unwrap()
             .try_deserialize()
             .unwrap()
+    }
+
+    #[cfg(feature = "websocket")]
+    #[tokio::test(start_paused = true)]
+    async fn expired_websocket_handshake_cannot_send_an_upgrade() {
+        use std::task::{Context, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const REQUEST: &[u8] = b"GET /mqtt HTTP/1.1\r\nHost: localhost\r\n\
+            Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n";
+
+        for expired in [false, true] {
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            let deadline = time::Instant::now() + Duration::from_secs(1);
+            let mut setup = Box::pin(time::timeout_at(
+                deadline,
+                Transport::websocket(Box::new(stream), deadline),
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(setup.as_mut().poll(&mut cx).is_pending());
+            if expired {
+                time::advance(Duration::from_secs(1)).await;
+            }
+            peer.write_all(REQUEST).await.unwrap();
+            let result = setup.await.unwrap();
+            if expired {
+                assert!(matches!(
+                    result,
+                    Err(Error::Remote(remote::Error::Network(
+                        network::Error::SetupTimeout
+                    )))
+                ));
+            } else {
+                assert!(result.is_ok());
+            }
+            drop(result);
+
+            let mut response = Vec::new();
+            time::timeout(Duration::from_secs(1), peer.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            if expired {
+                assert!(response.is_empty());
+            } else {
+                assert!(response.starts_with(b"HTTP/1.1 101 "));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_positive_accept_delays_advance_the_clock() {
+        let start = time::Instant::now();
+        for n in 1..=2 * ACCEPT_BATCH {
+            pace_accepts(Duration::ZERO, n).await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let delay = Duration::from_millis(10);
+        pace_accepts(delay, ACCEPT_BATCH).await;
+        assert!(start.elapsed() >= delay);
+    }
+
+    #[tokio::test]
+    async fn stalled_authentication_is_bounded_and_does_not_block_an_established_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = settings(addr);
+        let mut settings = config.v4.take().unwrap().remove("test").unwrap();
+        let (started, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        settings.set_auth_handler(move |id, _, password| {
+            let started = started.clone();
+            async move {
+                started.send(id.clone()).unwrap();
+                if id == "s" {
+                    std::future::pending::<()>().await;
+                }
+                password == "p"
+            }
+        });
+        let router = Router::new(0, config.router).spawn();
+        let mut server = Server::new(settings, router, V4);
+        let worker = tokio::spawn(async move { server.serve(listener, LinkType::Remote).await });
+        let login = |id, password| async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let mut packet = *b"\x10\x13\x00\x04MQTT\x04\xc2\x00\x1e\x00\x01x\x00\x01u\x00\x01p";
+            packet[14] = id;
+            packet[20] = password;
+            stream.write_all(&packet).await.unwrap();
+            stream
+        };
+
+        time::timeout(Duration::from_secs(5), async {
+            let mut live = login(b'a', b'p').await;
+            assert_eq!(pending.recv().await.unwrap(), "a");
+            assert_eq!(live.read_u32().await.unwrap(), 0x20020000);
+            // A failed authentication for the same ID must leave the
+            // existing registration intact.
+            let mut denied = login(b'a', b'!').await;
+            assert_eq!(pending.recv().await.unwrap(), "a");
+            assert_eq!(denied.read(&mut [0]).await.unwrap(), 0);
+            let mut slow = Vec::new();
+            for _ in 0..MAX_PENDING_CONNECTIONS {
+                slow.push(login(b's', b'p').await);
+                assert_eq!(pending.recv().await.unwrap(), "s");
+            }
+            let _next = login(b'b', b'p').await;
+            live.write_all(&[0xc0, 0]).await.unwrap();
+            assert_eq!(live.read_u16().await.unwrap(), 0xd000);
+            assert!(pending.try_recv().is_err());
+            // A timeout frees an admission permit even while the router's
+            // only registered slot is still in use.
+            assert_eq!(pending.recv().await.unwrap(), "b");
+            assert_eq!(slow[0].read(&mut [0]).await.unwrap(), 0);
+            live.write_all(&[0xc0, 0]).await.unwrap();
+            assert_eq!(live.read_u16().await.unwrap(), 0xd000);
+        })
+        .await
+        .unwrap();
+        worker.abort();
     }
 
     #[test]

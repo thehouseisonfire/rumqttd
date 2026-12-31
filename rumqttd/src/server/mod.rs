@@ -1,6 +1,6 @@
 #[cfg(test)]
 #[path = "../../tests/support/blocking.rs"]
-mod blocking;
+pub(crate) mod blocking;
 mod broker;
 #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
 mod tls;

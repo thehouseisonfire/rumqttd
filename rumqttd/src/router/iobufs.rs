@@ -14,12 +14,14 @@ use std::time::Instant;
 
 const MAX_INFLIGHT: usize = 100;
 
+pub type IncomingBuffer = Arc<Mutex<VecDeque<Packet>>>;
+
 #[derive(Debug)]
 pub struct Incoming {
     /// Identifier associated with connected client
     pub(crate) client_id: String,
     /// Recv buffer
-    pub(crate) buffer: Arc<Mutex<VecDeque<Packet>>>,
+    pub(crate) buffer: IncomingBuffer,
     /// incoming metrics
     pub(crate) meter: IncomingMeter,
 }
@@ -28,14 +30,14 @@ impl Incoming {
     #[inline]
     pub(crate) fn new(client_id: String) -> Self {
         Self {
-            buffer: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CHANNEL_CAPACITY))),
+            buffer: Arc::new(Mutex::new(VecDeque::new())),
             meter: Default::default(),
             client_id,
         }
     }
 
     #[inline]
-    pub(crate) fn buffer(&self) -> Arc<Mutex<VecDeque<Packet>>> {
+    pub(crate) fn buffer(&self) -> IncomingBuffer {
         self.buffer.clone()
     }
 
@@ -103,7 +105,7 @@ impl Outgoing {
     pub(crate) fn new(client_id: String, receive_maximum: u16) -> (Self, Receiver<()>) {
         let limit = MAX_INFLIGHT.min(usize::from(receive_maximum));
         let (handle, rx) = flume::bounded(MAX_CHANNEL_CAPACITY);
-        let data_buffer = VecDeque::with_capacity(MAX_CHANNEL_CAPACITY);
+        let data_buffer = VecDeque::new();
         let outgoing = Self {
             client_id,
             data_buffer: Arc::new(Mutex::new(data_buffer)),

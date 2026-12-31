@@ -193,7 +193,7 @@
       "source_anchor": "_Clean_Start",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/sessions.rs::resumed_v5_subscription_preserves_its_identifier",
       "scope": "A queued message reaches a resumed session with its original subscription identifier."
     },
@@ -607,7 +607,10 @@
       "summary": "1. If the ClientID represents a Client already connected to the Server, the Server sends a DISCONNECT packet to the existing Client with Reason Code of 0x8E (Session taken over) as described in section 4.13 and MUST close the Network Connection of the existing Client .",
       "source_anchor": "_Toc473620039",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
+      "test_coverage": "rumqttd/tests/protocol.rs::same_client_id_replaces_previous_connection",
+      "scope": "Default takeover policy. The loopback test checks reason 0x8E and closure. Router tests cover takeover between read polls and during the poll that returns EOF, stalled writes, full router queues and abandoned replacements. The allow-duplicate-clientid feature opts out."
     },
     {
       "id": "MQTT-3.1.4-4",
@@ -678,7 +681,7 @@
       "source_anchor": "_Toc385349255",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/protocol.rs::clean_connect_subscribe_and_ping"
     },
     {

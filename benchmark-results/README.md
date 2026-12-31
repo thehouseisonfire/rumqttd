@@ -53,7 +53,7 @@ handled 6,400 connections. MQTT 3.1.1 RSS rose from 6,992 KiB to 18,176 KiB.
 MQTT 5 rose from 6,684 KiB to 20,344 KiB and still grew in the last ten
 rounds. RSS alone cannot distinguish allocator reuse from live allocations.
 
-The clearest follow-up is to profile connection establishment. Both Rust
+The [connection admission study](connection-admission/README.md) investigates why both Rust
 brokers were near 920 connections/s with zero configured accept delay.
 The short traffic samples and shared host make smaller throughput
 differences difficult to interpret. These results apply to this loopback

@@ -291,12 +291,43 @@ async fn persistent_v4_session_resumes_and_clean_connect_resets_it() {
 #[cfg(not(feature = "allow-duplicate-clientid"))]
 #[tokio::test]
 async fn same_client_id_replaces_previous_connection() {
-    let addr = start().await.v4;
-    let mut old = connect(addr, V4, b'x', true, false).await;
-    let mut new = connect(addr, V4, b'x', true, false).await;
-    expect_closed(&mut old).await;
-    send(&mut new, 0xc0, &[]).await;
-    assert!(read(&mut new, 0xd0).await.is_empty());
+    let listeners = start().await;
+    for (old_version, old_addr, new_version, new_addr) in [
+        (V4, listeners.v4, V5, listeners.v5),
+        (V5, listeners.v5, V4, listeners.v4),
+    ] {
+        let mut old = connect(old_addr, old_version, b'x', true, false).await;
+        let mut new = connect(new_addr, new_version, b'x', true, false).await;
+        if matches!(old_version, V5) {
+            assert_eq!(read(&mut old, 0xe0).await, [0x8e]);
+        }
+        expect_closed(&mut old).await;
+        send(&mut new, 0xc0, &[]).await;
+        assert!(read(&mut new, 0xd0).await.is_empty());
+        send(&mut new, 0xe0, &[]).await;
+        expect_closed(&mut new).await;
+    }
+}
+
+#[tokio::test]
+async fn connack_precedes_a_pipelined_ping_response() {
+    use tokio::io::AsyncWriteExt;
+    let listeners = start().await;
+    for (addr, connect) in [
+        (listeners.v4, &b"\x00\x04MQTT\x04\x02\x00\x1e\x00\x01a"[..]),
+        (
+            listeners.v5,
+            &b"\x00\x04MQTT\x05\x02\x00\x1e\x00\x00\x01b"[..],
+        ),
+    ] {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut batch = vec![0x10, connect.len() as u8];
+        batch.extend_from_slice(connect);
+        batch.extend_from_slice(&[0xc0, 0]);
+        client.write_all(&batch).await.unwrap();
+        assert_eq!(&read(&mut client, 0x20).await[..2], [0, 0]);
+        assert!(read(&mut client, 0xd0).await.is_empty());
+    }
 }
 
 #[tokio::test]

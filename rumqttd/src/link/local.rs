@@ -1,12 +1,13 @@
 use crate::ConnectionId;
 use crate::protocol::{
-    Filter, LastWill, LastWillProperties, Packet, Publish, QoS, RetainForwardRule, Subscribe,
-    Unsubscribe,
+    ConnAck, ConnAckProperties, ConnectReturnCode, Filter, LastWill, LastWillProperties, Packet,
+    Publish, QoS, RetainForwardRule, Subscribe, Unsubscribe,
 };
 use crate::router::Ack;
 use crate::router::{
-    Connection, Event, Notification, Registration, ShadowRequest,
-    iobufs::{Incoming, Outgoing},
+    Accepted, Connection, Disconnects, Event, Notification, Registration, Reply, ShadowRequest,
+    TOPIC_ALIAS_MAX, Takeover,
+    iobufs::{Incoming, IncomingBuffer, Outgoing, OutgoingBuffer},
 };
 use bytes::Bytes;
 use flume::{Receiver, RecvError, RecvTimeoutError, SendError, Sender, TrySendError};
@@ -17,6 +18,7 @@ use std::collections::VecDeque;
 use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::oneshot;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
@@ -36,7 +38,14 @@ pub enum LinkError {
     Elapsed(#[from] tokio::time::error::Elapsed),
 }
 
-// used to build LinkTx and LinkRx
+pub(crate) struct RemoteRegistration {
+    pub tx: LinkTx,
+    pub rx: LinkRx,
+    pub ack: ConnAck,
+    pub properties: ConnAckProperties,
+    pub takeover: Arc<Takeover>,
+}
+
 pub struct LinkBuilder<'a> {
     tenant_id: Option<String>,
     client_id: &'a str,
@@ -112,17 +121,63 @@ impl<'a> LinkBuilder<'a> {
         self
     }
 
-    /// Remote and bridge tasks own both halves for the whole registration.
-    /// Local callers can keep publishing independently of their receiver.
+    pub fn build(self) -> Result<(LinkTx, LinkRx, Notification), LinkError> {
+        self.build_sync(false)
+    }
+
     pub(crate) fn build_managed(self) -> Result<(LinkTx, LinkRx, Notification), LinkError> {
-        let (tx, mut rx, ack) = self.build()?;
-        rx.disconnect_on_drop = true;
+        self.build_sync(true)
+    }
+
+    fn build_sync(self, managed: bool) -> Result<(LinkTx, LinkRx, Notification), LinkError> {
+        // Embedded callers may use this API inside or outside a Tokio runtime.
+        let (tx, rx) = flume::bounded(1);
+        let (request, pending) = self.prepare(Reply::Local(tx));
+        pending.router.send((0, Event::Connect(request)))?;
+        let accepted = rx.recv()?;
+        let ack = Notification::DeviceAck(Ack::ConnAck(
+            accepted.id,
+            connack(accepted.session_present),
+            Some(connack_properties()),
+        ));
+        let (tx, rx) = pending.finish(accepted, managed)?;
         Ok((tx, rx, ack))
     }
 
-    pub fn build(self) -> Result<(LinkTx, LinkRx, Notification), LinkError> {
-        // Connect to router
-        // Local connections to the router shall have access to all subscriptions
+    pub(crate) async fn build_remote(
+        self,
+        server_disconnect: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<RemoteRegistration, LinkError> {
+        let (tx, reply) = oneshot::channel();
+        let (mut request, pending) = self.prepare(Reply::Remote { tx, deadline });
+        let (signal, takeover) = Takeover::channel();
+        request.connection.takeover = Some(signal);
+        request.connection.supports_server_disconnect = server_disconnect;
+        let mut guard = PendingRegistration {
+            reply,
+            link: &pending,
+        };
+        pending
+            .router
+            .send_async((0, Event::Connect(request)))
+            .await?;
+        let accepted = (&mut guard.reply)
+            .await
+            .map_err(|_| RecvError::Disconnected)?;
+        drop(guard);
+        let ack = connack(accepted.session_present);
+        let (tx, rx) = pending.finish(accepted, true)?;
+        Ok(RemoteRegistration {
+            tx,
+            rx,
+            ack,
+            properties: connack_properties(),
+            takeover,
+        })
+    }
+
+    fn prepare(self, reply: Reply) -> (Box<Registration>, PendingLink) {
         let mut connection = Connection::new(
             self.tenant_id,
             self.client_id.to_owned(),
@@ -139,33 +194,77 @@ impl<'a> LinkBuilder<'a> {
         let incoming = Incoming::new(connection.client_id.to_owned());
         let (outgoing, link_rx) =
             Outgoing::new(connection.client_id.to_owned(), self.receive_maximum);
-        let outgoing_data_buffer = outgoing.buffer();
-        let incoming_data_buffer = incoming.buffer();
-
-        let event = Event::Connect(Box::new(Registration {
-            connection,
-            incoming,
-            outgoing,
-        }));
-
-        self.router_tx.send((0, event))?;
-
-        link_rx.recv()?;
-        let notification = outgoing_data_buffer
-            .lock()
-            .pop_front()
-            .ok_or(LinkError::NotConnectionAck)?;
-
-        // Right now link identifies failure with dropped rx in router,
-        // which is probably ok. We need this here to get id assigned by router
-        let id = match notification {
-            Notification::DeviceAck(Ack::ConnAck(id, ..)) => id,
-            _message => return Err(LinkError::NotConnectionAck),
+        let pending = PendingLink {
+            router: self.router_tx,
+            incoming: incoming.buffer(),
+            outgoing: outgoing.buffer(),
+            link_rx,
         };
+        (
+            Box::new(Registration {
+                connection,
+                incoming,
+                outgoing,
+                reply,
+            }),
+            pending,
+        )
+    }
+}
 
-        let tx = LinkTx::new(id, self.router_tx.clone(), incoming_data_buffer);
-        let rx = LinkRx::new(id, self.router_tx, link_rx, outgoing_data_buffer);
-        Ok((tx, rx, notification))
+fn connack(session_present: bool) -> ConnAck {
+    ConnAck {
+        session_present,
+        code: ConnectReturnCode::Success,
+    }
+}
+
+fn connack_properties() -> ConnAckProperties {
+    ConnAckProperties {
+        topic_alias_max: Some(TOPIC_ALIAS_MAX),
+        ..Default::default()
+    }
+}
+
+struct PendingLink {
+    router: Sender<(ConnectionId, Event)>,
+    incoming: IncomingBuffer,
+    outgoing: OutgoingBuffer,
+    link_rx: Receiver<()>,
+}
+
+impl PendingLink {
+    fn finish(self, accepted: Accepted, managed: bool) -> Result<(LinkTx, LinkRx), LinkError> {
+        // A takeover can remove this slot between the router sending the
+        // reply and the synchronous or asynchronous caller consuming it.
+        if self.link_rx.is_disconnected() {
+            return Err(RecvError::Disconnected.into());
+        }
+        let tx = LinkTx::new(accepted.id, self.router.clone(), self.incoming);
+        let mut rx = LinkRx::new(accepted.id, self.router, self.link_rx, self.outgoing);
+        // Remote and bridge tasks own both halves. Local publishers may
+        // keep sending after the receiver is dropped.
+        rx.cleanup = managed.then_some(accepted.cleanup);
+        Ok((tx, rx))
+    }
+}
+
+struct PendingRegistration<'a> {
+    reply: oneshot::Receiver<Accepted>,
+    link: &'a PendingLink,
+}
+
+impl Drop for PendingRegistration<'_> {
+    fn drop(&mut self) {
+        // Close first to make the handoff atomic with respect to cancellation.
+        // A failed send leaves cleanup with the router. If the reply arrived
+        // but was never polled, this task owns the registration instead.
+        self.reply.close();
+        if let Ok(accepted) = self.reply.try_recv() {
+            accepted
+                .cleanup
+                .submit(&self.link.router, accepted.id, &self.link.outgoing);
+        }
     }
 }
 
@@ -250,8 +349,10 @@ impl LinkTx {
 
     fn push(&mut self, data: Packet) -> Result<usize, LinkError> {
         let pending = self.enqueue(data);
-        self.router_tx
-            .send((self.connection_id, Event::DeviceData))?;
+        self.router_tx.send((
+            self.connection_id,
+            Event::DeviceData(self.recv_buffer.clone()),
+        ))?;
         Ok(pending.commit())
     }
 
@@ -267,15 +368,20 @@ impl LinkTx {
         // The router takes this same lock to drain the batch. Reserve the
         // wakeup first so a failed try_send never publishes a rejected packet.
         let mut buffer = self.recv_buffer.lock();
-        self.router_tx
-            .try_send((self.connection_id, Event::DeviceData))?;
+        self.router_tx.try_send((
+            self.connection_id,
+            Event::DeviceData(self.recv_buffer.clone()),
+        ))?;
         buffer.push_back(data);
         Ok(buffer.len())
     }
 
     pub(crate) async fn notify(&self) -> Result<(), LinkError> {
         self.router_tx
-            .send_async((self.connection_id, Event::DeviceData))
+            .send_async((
+                self.connection_id,
+                Event::DeviceData(self.recv_buffer.clone()),
+            ))
             .await?;
 
         Ok(())
@@ -323,9 +429,12 @@ impl LinkTx {
 
     /// Request to get device shadow
     pub fn shadow<S: Into<String>>(&mut self, filter: S) -> Result<(), LinkError> {
-        let message = Event::Shadow(ShadowRequest {
-            filter: filter.into(),
-        });
+        let message = Event::Shadow(
+            ShadowRequest {
+                filter: filter.into(),
+            },
+            self.recv_buffer.clone(),
+        );
 
         self.router_tx.try_send((self.connection_id, message))?;
         Ok(())
@@ -334,7 +443,7 @@ impl LinkTx {
 
 #[derive(Debug)]
 pub struct LinkRx {
-    disconnect_on_drop: bool,
+    cleanup: Option<Arc<Disconnects>>,
     connection_id: ConnectionId,
     router_tx: Sender<(ConnectionId, Event)>,
     router_rx: Receiver<()>,
@@ -344,12 +453,10 @@ pub struct LinkRx {
 
 impl Drop for LinkRx {
     fn drop(&mut self) {
-        if self.disconnect_on_drop && !self.router_rx.is_disconnected() {
-            // Shutdown may already have cancelled this task's runtime. The
-            // router runs on its own thread and must see cleanup even if the
-            // bounded queue is temporarily full.
-            let event = Event::Disconnect(Arc::clone(&self.send_buffer));
-            let _ = self.router_tx.send((self.connection_id, event));
+        if let Some(cleanup) = &self.cleanup
+            && !self.router_rx.is_disconnected()
+        {
+            cleanup.submit(&self.router_tx, self.connection_id, &self.send_buffer);
         }
     }
 }
@@ -362,12 +469,12 @@ impl LinkRx {
         outgoing_data_buffer: Arc<Mutex<VecDeque<Notification>>>,
     ) -> LinkRx {
         LinkRx {
-            disconnect_on_drop: false,
+            cleanup: None,
             connection_id,
             router_tx,
             router_rx,
             send_buffer: outgoing_data_buffer,
-            cache: VecDeque::with_capacity(100),
+            cache: VecDeque::new(),
         }
     }
 
@@ -434,13 +541,14 @@ impl LinkRx {
     }
 
     pub fn ready(&self) -> Result<(), LinkError> {
-        self.router_tx.send((self.connection_id, Event::Ready))?;
+        self.router_tx
+            .send((self.connection_id, Event::Ready(self.send_buffer.clone())))?;
         Ok(())
     }
 
     pub async fn wake(&self) -> Result<(), LinkError> {
         self.router_tx
-            .send_async((self.connection_id, Event::Ready))
+            .send_async((self.connection_id, Event::Ready(self.send_buffer.clone())))
             .await?;
 
         Ok(())

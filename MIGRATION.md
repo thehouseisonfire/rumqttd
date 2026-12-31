@@ -63,6 +63,31 @@ address. Applications that relied on the broker installing a process-wide
 metrics recorder should install their own recorder for application metrics.
 The console no longer counts toward `max_connections`.
 
+## Connection setup
+
+Set `next_connection_delay_ms = 0` on each listener where you want unpaced
+accepts. A zero value previously still waited on the Tokio timer after
+each accept. Positive values still pause the listener after spawning each
+setup task. The sample configuration keeps its 1 ms delay.
+
+Each listener now runs up to 64 concurrent setups. Additional sockets wait
+in the operating system's backlog. This limit is independent of the router's
+`max_connections`. The listener's `connection_timeout_ms` now covers all
+setup work from TCP accept through the CONNACK flush, including TLS,
+WebSocket negotiation, authentication and router registration. Allow time
+for those steps when choosing the timeout.
+
+Listeners load TLS credentials once at startup. Restart the listener or
+broker to apply changes to certificates, keys or trust roots. Replacing a
+file on disk no longer changes the credentials for the next connection.
+
+By default, when a new connection takes over an active client ID, the
+broker allows up to one second for the previous MQTT 5 connection to
+finish any outstanding write and flush DISCONNECT with reason `0x8E`.
+It then closes the old connection even if the peer has stopped reading.
+An existing MQTT 3.1.1 connection closes immediately without a DISCONNECT.
+The replacement does not wait for the old connection to close.
+
 ## Will handling in embedded brokers
 
 `Router::handle_last_will` has been removed. Remove calls to this method and

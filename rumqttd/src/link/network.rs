@@ -2,6 +2,8 @@ use bytes::BytesMut;
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
+    pin::Pin,
+    task::{Poll, ready},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -18,6 +20,15 @@ pub enum Error {
     Protocol(#[from] protocol::Error),
     #[error("Keep alive timeout")]
     KeepAlive,
+    #[error("Connection setup timed out")]
+    SetupTimeout,
+}
+
+pub(crate) fn check_setup_deadline(deadline: Instant) -> Result<(), Error> {
+    if Instant::now() >= deadline {
+        return Err(Error::SetupTimeout);
+    }
+    Ok(())
 }
 
 /// Network transforms packets <-> frames efficiently. It takes
@@ -151,6 +162,40 @@ impl<P: Protocol> Network<P> {
         Ok(())
     }
 
+    /// The listener's timeout wakes stalled tasks, but cannot interrupt a
+    /// synchronous encoder or multiple successful writes in the same poll.
+    pub async fn write_connack(
+        &mut self,
+        ack: protocol::ConnAck,
+        properties: Option<protocol::ConnAckProperties>,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        check_setup_deadline(deadline)?;
+        self.protocol
+            .write(Packet::ConnAck(ack, properties), &mut self.write)?;
+
+        let mut socket = Pin::new(&mut self.socket);
+        let mut remaining = &self.write[..];
+        std::future::poll_fn(|cx| {
+            while !remaining.is_empty() {
+                check_setup_deadline(deadline)?;
+                match ready!(socket.as_mut().poll_write(cx, remaining)) {
+                    Ok(0) => return Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero).into())),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Poll::Ready(Err(e.into())),
+                }
+            }
+
+            check_setup_deadline(deadline)?;
+            ready!(socket.as_mut().poll_flush(cx))?;
+            Poll::Ready(check_setup_deadline(deadline))
+        })
+        .await?;
+        self.write.clear();
+        Ok(())
+    }
+
     pub async fn writev(&mut self, packets: VecDeque<Packet>) -> Result<(), Error> {
         let disconnect = matches!(packets.back(), Some(Packet::Disconnect(..)));
         for packet in packets {
@@ -230,6 +275,25 @@ mod tests {
             peer.write_all(&[0]).await.unwrap();
             assert!(matches!(read.await, Err(Error::KeepAlive)));
         }
+    }
+
+    #[tokio::test]
+    async fn connack_flushes_before_the_link_starts() {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut network = Network::new(Box::new(tokio::io::BufStream::new(socket)), 1024, 16, V4);
+        let ack = protocol::ConnAck {
+            session_present: false,
+            code: protocol::ConnectReturnCode::Success,
+        };
+        network
+            .write_connack(ack, None, Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        let packet = timeout(Duration::from_secs(1), peer.read_u32())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet, 0x20020000);
     }
 
     #[tokio::test]

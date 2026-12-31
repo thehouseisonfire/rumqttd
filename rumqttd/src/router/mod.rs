@@ -17,6 +17,7 @@ mod connection;
 mod graveyard;
 pub mod iobufs;
 mod logs;
+mod registration;
 mod routing;
 mod scheduler;
 pub(crate) mod shared_subs;
@@ -25,8 +26,11 @@ mod wills;
 
 pub use alertlog::Alert;
 pub use connection::Connection;
+pub(crate) use registration::{Accepted, Disconnects, Reply, Takeover};
 pub use routing::Router;
 pub use waiters::Waiters;
+
+pub(crate) const TOPIC_ALIAS_MAX: u16 = 4096;
 
 pub const MAX_SCHEDULE_ITERATIONS: usize = 100;
 pub const MAX_CHANNEL_CAPACITY: usize = 200;
@@ -38,6 +42,7 @@ pub struct Registration {
     pub connection: Connection,
     pub incoming: iobufs::Incoming,
     pub outgoing: iobufs::Outgoing,
+    pub(crate) reply: Reply,
 }
 
 #[derive(Debug)]
@@ -49,14 +54,16 @@ pub enum Event {
     /// New alert link
     NewAlert(flume::Sender<Vec<Alert>>),
     /// Connection ready to receive more data
-    Ready,
+    Ready(iobufs::OutgoingBuffer),
     /// Data for native commitlog
-    DeviceData,
+    DeviceData(iobufs::IncomingBuffer),
     /// A worker dropped its registration. Its buffer identifies the owner
     /// even if the numeric connection slot has already been reused.
     Disconnect(iobufs::OutgoingBuffer),
+    /// Ordered cleanup for links dropped while the channel was full.
+    DisconnectBatch,
     /// Shadow
-    Shadow(ShadowRequest),
+    Shadow(ShadowRequest, iobufs::IncomingBuffer),
     /// Collect and send alerts to all alerts links
     SendAlerts,
     /// Collect and send meters to all meters links

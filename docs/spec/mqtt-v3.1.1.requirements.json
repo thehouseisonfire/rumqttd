@@ -203,7 +203,7 @@
       "source_anchor": "_Ref362965194",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/protocol.rs::persistent_v4_session_resumes_and_clean_connect_resets_it",
       "scope": "After a clean connection ends, a persistent reconnect with the same client ID reports no stored session."
     },
@@ -525,7 +525,7 @@
       "source_anchor": "_Toc384800405",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/protocol.rs::same_client_id_replaces_previous_connection",
       "scope": "Default policy. The allow-duplicate-clientid feature opts out of takeover."
     },
@@ -578,7 +578,7 @@
       "source_anchor": "_Toc385349255",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/protocol.rs::clean_connect_subscribe_and_ping"
     },
     {
@@ -590,7 +590,7 @@
       "source_anchor": "_Toc385349255",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/protocol.rs::persistent_v4_session_resumes_and_clean_connect_resets_it"
     },
     {
@@ -602,7 +602,7 @@
       "source_anchor": "_Toc385349255",
       "occurrences": 3,
       "compliance_status": "tested",
-      "evidence": "rumqttd/src/router/routing.rs::handle_new_connection",
+      "evidence": "rumqttd/src/router/routing.rs::commit_registration",
       "test_coverage": "rumqttd/tests/protocol.rs::persistent_v4_session_resumes_and_clean_connect_resets_it"
     },
     {

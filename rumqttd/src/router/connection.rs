@@ -5,7 +5,7 @@ use crate::protocol::LastWillProperties;
 use crate::{Topic, protocol::LastWill};
 use std::collections::{HashMap, HashSet};
 
-use super::ConnectionEvents;
+use super::{ConnectionEvents, registration::TakeoverSender};
 
 /// Used to register a new connection with the router
 /// Connection messages encompasses a handle for router to
@@ -19,6 +19,8 @@ pub struct Connection {
     pub dynamic_filters: bool,
     /// Discard any previous session at CONNECT.
     pub clean: bool,
+    pub(crate) supports_server_disconnect: bool,
+    pub(crate) takeover: Option<TakeoverSender>,
     /// Seconds to keep state after disconnect. u32::MAX means indefinitely.
     pub(crate) session_expiry_interval: u32,
     /// Subscriptions
@@ -61,6 +63,8 @@ impl Connection {
             tenant_prefix,
             dynamic_filters,
             clean,
+            supports_server_disconnect: false,
+            takeover: None,
             session_expiry_interval: if clean { 0 } else { u32::MAX },
             subscriptions: HashSet::default(),
             last_will: None,

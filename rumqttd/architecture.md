@@ -12,14 +12,20 @@ The `Broker` when created spawns a `Router` which listens on the receiver for an
 
 `LinkRx` is responsible for sending `Notification` from `Router` to `RemoteLink` and `LinkTx` is responsible for sending `Event`s from `RemoteLink` to `Router`, though `RemoteLink` is not the only thing sending `Event`s to `Router`.
 
-Whenever a new connection is received, a `Network` is spawned to handle the connection stream, and a `LinTx`-`LinkRx` pair wrapped in a `RemoteLink` is spawned which is responsible to:
+Each listener reserves a permit before accepting a socket. A separate task
+performs transport negotiation, reads CONNECT, authenticates the client and
+awaits the router's registration decision. One timeout covers all these steps
+and the CONNACK flush. The permit is released on completion, failure or
+cancellation. Established connections use no setup permits.
 
-1. initiate he MQTT connection using the corresponding `Network` and registering the connection with the `Router`.
-2. asynchronously await on
-   - `Network` for reading packets
-   - `LinkRx` for notifications from router which need to be forwarded to `Network`.
+The listener allows 64 concurrent setups. When the configured delay is zero,
+it yields to other tasks after every eight accepts. A positive delay still
+paces each accept. TLS listeners reuse the acceptor prepared at startup.
 
-There are separate shared buffers (`Arc<Mutex<..>>`s) for `LinkTx` and `LinkRx` which is used to actually send notifications and events over, and the mpsc channel is just used to notify that there is something present in the shared buffer.
+After CONNACK the task forwards packets between `Network` and the router.
+`LinkTx` and `LinkRx` share separate input and output queues with the router.
+They grow on demand. Each wakeup identifies its queue so a stale event for a
+reused connection ID cannot affect the new owner.
 
 ## `Connection`
 
@@ -55,15 +61,53 @@ There are separate shared buffers (`Arc<Mutex<..>>`s) for `LinkTx` and `LinkRx` 
 
 ### New Connection Event
 
-Whenever a new connection is formed (which `Router` gets informed of via `Event::Connect`), the router:
+The router handles `Event::Connect` on its own thread. It resolves client ID
+takeover, checks capacity, applies Clean Session or Clean Start and restores
+any persistent session and subscription indexes. The router returns the slot
+and Session Present flag on a dedicated reply channel. The network task
+writes CONNACK before reading pipelined packets or draining replay. New
+sessions start paused until they have work. Resumed sessions are scheduled
+for replay.
 
-1. checks if adding new connection exceeds the total number of allowed connections or not.
-2. if clean session is not requested, retrieve the any pending data and acks that were not sent
-   - **NOTE:** The metrics of the previous session are still retrieved, regardless of whether a new session was requested or not.
-3. necessary initializations are made
-4. finally a connack is sent back
+The router checks for cancellation and expiry when it receives a request
+and again after validation, tracing and client ID lookup. The second check
+is the point at which the router commits to replacing the previous owner.
+An abandoned request before that point leaves the owner and session intact.
+Cancellation after that point follows the normal registration cleanup path.
+Both local and remote callers reject a reply if the registration has already
+closed.
 
-When a new connection is added, we don't add the corresponding `ConnectionId` to the `readyqueue` because we directly append the connack to the shared buffer and notify `RemoteLink` here itself instead of waiting for `Router::consume` to do so.
+The listener checks the setup deadline before each poll of a TLS or
+WebSocket handshake and again when the handshake finishes. The remote task
+checks it after decoding CONNECT and before authentication. For both
+accepted and rejected connections it checks the deadline before encoding
+CONNACK, before each transport write and flush, and after the flush.
+A synchronous codec can finish late without starting another operation.
+
+The router records the takeover time before waking the old task. The task
+checks that shared timestamp when a read completes, so it can see a takeover
+that started during the read itself. A pending handshake or established
+MQTT 3.1.1 link closes immediately.
+
+An established MQTT 5 link cancels pending device data and readiness
+notifications to the router. It ignores the read result so a peer that
+closes its write half can still receive Session Taken Over.
+The task has one second from takeover to finish any socket write in progress
+and flush the queued DISCONNECT. If the transport stalls, the task drops
+the socket without appending a DISCONNECT inside a partial packet.
+The replacement proceeds independently.
+
+If the reply fails, the router unregisters the link immediately. Once the
+router sends its reply, the waiting task owns cleanup until it hands the
+registration to the managed receiver.
+
+When the router channel is full, disconnects share a batch while its
+`DisconnectBatch` marker waits for capacity. Once the marker enters the
+channel, the batch closes. This keeps earlier device data ahead of cleanup
+and later registrations behind it. A final graceful DISCONNECT can still
+suppress the Will. The router processes each disconnect within its normal
+event budget, resuming unfinished batches before reading the next event.
+The batch survives listener shutdown and needs only one waiting sender.
 
 ### Device Data Event
 

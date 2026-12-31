@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Register network clients asynchronously and grow link queues on demand.
+- Allow up to 64 concurrent setups per listener. Apply the connection timeout
+  from TCP accept through CONNACK, including TLS, WebSockets and authentication.
+- Load TLS credentials once per listener. [Restart the listener](../MIGRATION.md#connection-setup)
+  to pick up new credentials.
 - Package the broker as `rumqttd-next` and the segmented log as `rumqttd-store-next`.
   The library and executable retain the name `rumqttd`.
 - Require Rust 1.89 and use edition 2024. Update the TLS and WebSocket dependencies.
@@ -28,6 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Skip the accept timer when `next_connection_delay_ms` is zero.
+- Preserve the existing client and session when a replacement expires or
+  is cancelled before the router commits to takeover.
+- Stop pending TLS and WebSocket handshakes when the setup deadline expires.
+- Send MQTT 5 Session Taken Over even when the router queue is full or the
+  old client closes its write half during takeover. Close the old socket
+  within one second if a write stalls.
+- Ignore stale events after slot reuse and reject stale registration replies
+  on local and remote links.
+- Batch disconnects when the router queue fills, preserving event order and
+  avoiding quadratic cleanup during mass disconnects.
+- Check the setup deadline before authentication and at each CONNACK write
+  and flush, including rejections and partial writes.
 - Cap live and retained deliveries at the lower of published and granted QoS.
 - Decode MQTT 5 CONNACK packets through the public protocol codec.
 - Honor MQTT 5 Receive Maximum for fresh, retained and retransmitted publications on each connection.
