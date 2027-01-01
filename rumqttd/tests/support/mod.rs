@@ -13,10 +13,15 @@ pub enum Version {
     V5 = 5,
 }
 
-// Use independent wire fixtures. Every packet in these cases fits a one-byte Remaining Length.
+// Use independent wire fixtures. Large SUBSCRIBE batches need two length bytes.
 pub async fn send(stream: &mut TcpStream, header: u8, body: &[u8]) {
-    assert!(body.len() < 128);
-    let mut frame = vec![header, body.len() as u8];
+    let mut frame = vec![header];
+    let mut len = body.len();
+    while len >= 128 {
+        frame.push(len as u8 | 0x80);
+        len >>= 7;
+    }
+    frame.push(len as u8);
     frame.extend_from_slice(body);
     stream.write_all(&frame).await.unwrap();
 }

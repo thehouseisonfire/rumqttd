@@ -1,4 +1,4 @@
-use super::DataRequest;
+use super::{DataRequest, INDEX_THRESHOLD};
 use crate::ConnectionId;
 use hashlink::LinkedHashMap;
 use std::collections::VecDeque;
@@ -6,9 +6,6 @@ use std::sync::Arc;
 
 type Waiter = (ConnectionId, DataRequest);
 type Key = (ConnectionId, Arc<str>);
-
-// Bound a small queue's linear search without indexing every broadcast.
-const INDEX_THRESHOLD: usize = 32;
 
 /// Requests parked on one log, in wake-up order. A connection can have
 /// ordinary and shared subscriptions on the same log, so use the full path.

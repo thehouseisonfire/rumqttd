@@ -20,7 +20,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use super::alertlog::{Alert, AlertLog};
 use super::graveyard::{Graveyard, SessionState};
-use super::logs::{AckLog, DataLog, PublishData};
+use super::logs::{AckLog, DataLog, PublishData, RetainedDelivery};
 use super::scheduler::{ScheduleReason, Scheduler};
 use super::shared_subs::SharedGroup;
 use super::{
@@ -98,17 +98,23 @@ const MAX_PENDING_RETAINED: usize = 4096;
 const MAX_RETAINED_EXPIRATIONS_PER_TURN: usize = 128;
 
 impl DataRequest {
-    fn replace_options(
+    fn replace_subscription(
         &mut self,
         outgoing: &mut Outgoing,
         qos: QoS,
         subscription_id: Option<usize>,
+        mut snapshot: VecDeque<RetainedDelivery>,
     ) {
         if self.subscription_id != subscription_id {
             outgoing.replace_identifier(&self.filter, subscription_id);
             self.subscription_id = subscription_id;
         }
         self.qos = qos as u8;
+        if self.retained.is_empty() {
+            self.retained = snapshot;
+        } else {
+            self.retained.append(&mut snapshot);
+        }
     }
 }
 
@@ -306,7 +312,7 @@ impl Router {
     }
 
     fn release_offline_memberships(&mut self, session: &SessionState) {
-        for request in &session.tracker.data_requests {
+        for request in session.tracker.data_requests.iter() {
             if let Some(group) = self.shared_subscriptions.get_mut(request.filter.as_ref()) {
                 group.offline -= 1;
                 if group.is_empty() {
@@ -422,7 +428,7 @@ impl Router {
         assert_eq!(self.ackslog.insert(ackslog), connection_id);
         // Rebuild live indexes with the new slot. Reusing the stored requests
         // preserves cursors and avoids a second retained-message replay.
-        for request in &tracker.data_requests {
+        for request in tracker.data_requests.iter() {
             if let Some(group) = self.shared_subscriptions.get_mut(request.filter.as_ref()) {
                 group.offline -= 1;
             }
@@ -522,7 +528,7 @@ impl Router {
             }
         }
         let expiry = connection.session_expiry_interval;
-        for request in &tracker.data_requests {
+        for request in tracker.data_requests.iter() {
             if expiry != 0
                 && let Some(group) = self.shared_subscriptions.get_mut(request.filter.as_ref())
             {
@@ -725,7 +731,11 @@ impl Router {
                         };
                         self.unregister_filter(id, filter);
                         self.ibufs[id].meter.unregister_subscription(filter);
-                        if let Some(request) = self.take_request(id, &path) {
+                        if let Some(request) = self.scheduler.trackers[id]
+                            .data_requests
+                            .remove(&path)
+                            .or_else(|| self.take_unscheduled(id, &path))
+                        {
                             self.connections[id].pending_retained -= request.retained.len();
                         }
                         reasons.push(UnsubAckReason::Success);
@@ -925,19 +935,16 @@ impl Router {
             .remove(id, filter)
     }
 
-    // A subscription owns one request. It can be scheduled, parked, or
-    // woken by a PUBLISH earlier in the current batch of device packets.
-    fn take_request(&mut self, id: ConnectionId, filter: &Arc<str>) -> Option<DataRequest> {
-        self.scheduler
-            .untrack(id, filter)
-            .or_else(|| self.take_parked(id, filter))
-            .or_else(|| {
-                let pos = self
-                    .notifications
-                    .iter()
-                    .position(|(owner, request)| *owner == id && request.filter == *filter)?;
-                self.notifications.remove(pos).map(|(_, request)| request)
-            })
+    // A request outside the scheduler is parked or was woken by a
+    // PUBLISH earlier in this batch of device packets.
+    fn take_unscheduled(&mut self, id: ConnectionId, filter: &Arc<str>) -> Option<DataRequest> {
+        self.take_parked(id, filter).or_else(|| {
+            let pos = self
+                .notifications
+                .iter()
+                .position(|(owner, request)| *owner == id && request.filter == *filter)?;
+            self.notifications.remove(pos).map(|(_, request)| request)
+        })
     }
 
     fn prepare_filter(
@@ -946,7 +953,7 @@ impl Router {
         filter: &protocol::Filter,
         subscription_id: Option<usize>,
     ) -> SubscribeReasonCode {
-        let connection = &self.connections[id];
+        let connection = &mut self.connections[id];
         let existing = connection.subscriptions.get(filter.path.as_str());
         let replacing = existing.is_some();
         let replay = match filter.retain_forward_rule {
@@ -957,7 +964,7 @@ impl Router {
 
         // Check the whole filter before modifying any existing subscription.
         // Stop at the first excess match, even for a very broad wildcard.
-        let mut snapshot = if replay && shared_filter(&filter.path).is_none() {
+        let snapshot = if replay && shared_filter(&filter.path).is_none() {
             let available = MAX_PENDING_RETAINED - connection.pending_retained;
             let Some(snapshot) =
                 self.datalog
@@ -975,30 +982,38 @@ impl Router {
             QoS::AtLeastOnce => SubscribeReasonCode::QoS1,
             QoS::ExactlyOnce => SubscribeReasonCode::QoS2,
         };
-        // A parked request is already caught up. With no replay to send,
-        // replacing its options should leave its position in the queue intact.
-        if snapshot.is_empty()
-            && let Some(path) = existing
-            && let Some(request) = self
-                .datalog
-                .waiters_mut(topic_filter(path))
-                .and_then(|waiters| waiters.get_mut(id, path))
-        {
-            request.replace_options(&mut self.obufs[id], filter.qos, subscription_id);
-            return granted;
+        connection.pending_retained += snapshot.len();
+        // Scheduled requests keep their place even when a replay is due.
+        // Parked requests only need scheduling if there is a replay to send.
+        if let Some(path) = existing {
+            let mut request = self.scheduler.trackers[id].data_requests.get_mut(path);
+            if request.is_none() && snapshot.is_empty() {
+                request = self
+                    .datalog
+                    .waiters_mut(topic_filter(path))
+                    .and_then(|waiters| waiters.get_mut(id, path));
+            }
+            if let Some(request) = request {
+                request.replace_subscription(
+                    &mut self.obufs[id],
+                    filter.qos,
+                    subscription_id,
+                    snapshot,
+                );
+                return granted;
+            }
         }
 
         let previous = existing
             .cloned()
-            .and_then(|path| self.take_request(id, &path));
-        self.connections[id].pending_retained += snapshot.len();
+            .and_then(|path| self.take_unscheduled(id, &path));
         let request = if let Some(mut request) = previous {
-            request.replace_options(&mut self.obufs[id], filter.qos, subscription_id);
-            if request.retained.is_empty() {
-                request.retained = snapshot;
-            } else {
-                request.retained.append(&mut snapshot);
-            }
+            request.replace_subscription(
+                &mut self.obufs[id],
+                filter.qos,
+                subscription_id,
+                snapshot,
+            );
             request
         } else {
             let (filter_idx, cursor) = self.datalog.next_native_offset(topic_filter(&filter.path));
@@ -1018,7 +1033,6 @@ impl Router {
         }
         self.scheduler.track(id, request);
         self.scheduler.reschedule(id, ScheduleReason::NewFilter);
-        debug_assert!(self.scheduler.check_tracker_duplicates(id).is_none());
         granted
     }
 
@@ -1071,10 +1085,9 @@ impl Router {
                         // if no requests is in skip list, that means
                         // we have nothing left to process, i.e. we caughtup
                         self.scheduler.pause(id, PauseReason::Caughtup);
+                        return Some(());
                     }
-                    // add back the skipped requests!
-                    self.scheduler.trackv(id, skipped_requests);
-                    return Some(());
+                    break;
                 }
             };
 
@@ -1117,9 +1130,10 @@ impl Router {
             }
         }
 
-        // Add requests back to the tracker if there are any
-        requests.extend(skipped_requests);
-        self.scheduler.trackv(id, requests);
+        for request in skipped_requests {
+            requests.push_back(request);
+        }
+        self.scheduler.finish_turn(id, requests);
         Some(())
     }
 
@@ -1798,7 +1812,7 @@ mod registration_tests {
             link.tx.buffer().push_back(subscribe(QoS::AtLeastOnce));
             router.handle_device_payload(id);
             // The SUBACK still needs a turn, but the data request does not.
-            assert!(router.scheduler.trackers[id].data_requests.is_empty());
+            assert_eq!(router.scheduler.trackers[id].data_requests.len(), 0);
             let mut parked = router.datalog.waiters("a/+").unwrap().iter();
             let (owner, request) = parked.next().unwrap();
             assert_eq!(owner, id);

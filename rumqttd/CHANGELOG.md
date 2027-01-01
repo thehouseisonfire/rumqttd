@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Update parked subscriptions in place when no replay is due. Index large
   queues on demand so repeated replacements preserve wake-up order without
   scanning every subscriber each time.
+- Keep scheduled subscriptions in their original queue positions on replacement.
+  Index large queues on demand to avoid quadratic work in reverse-order batches.
 - Look up retained messages directly for exact topic filters so repeated
   subscriptions avoid scanning unrelated retained topics.
 - Stop retained replay selection at the first excess match. Reclaim expired

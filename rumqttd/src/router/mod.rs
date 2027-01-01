@@ -35,6 +35,9 @@ pub use waiters::Waiters;
 
 pub(crate) const TOPIC_ALIAS_MAX: u16 = 4096;
 
+// Bound linear searches in both scheduled and parked request queues.
+const INDEX_THRESHOLD: usize = 32;
+
 pub const MAX_SCHEDULE_ITERATIONS: usize = 100;
 pub const MAX_CHANNEL_CAPACITY: usize = 200;
 

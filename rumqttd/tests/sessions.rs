@@ -196,6 +196,56 @@ async fn retain(publisher: &mut TcpStream, topic: u8) {
 }
 
 #[tokio::test]
+async fn reverse_replacements_preserve_scheduled_order_and_apply_the_last_qos() {
+    const TOPICS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn";
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    let retained = [TOPICS[0], TOPICS[TOPICS.len() - 1]];
+    for topic in retained {
+        retain(&mut publisher, topic).await;
+    }
+
+    for (version, addr) in [(V4, listeners.v4), (V5, listeners.v5)] {
+        let mut subscriber = connect(addr, version, b's', true, false).await;
+        // One SUBSCRIBE keeps all 40 requests scheduled until the replacements
+        // have been processed. Only the first and last filters match retained data.
+        let mut body = vec![0, 1];
+        if matches!(version, V5) {
+            body.push(0);
+        }
+        let mut ack = body.clone();
+        for &topic in TOPICS {
+            body.extend([0, 3, b'a', b'/', topic, 0]);
+            ack.push(0);
+        }
+        let options = match version {
+            V4 => 1,
+            V5 => 0x21, // QoS 1, no additional retained replay
+        };
+        for &topic in TOPICS.iter().rev() {
+            body.extend([0, 3, b'a', b'/', topic, options]);
+            ack.push(1);
+        }
+        send(&mut subscriber, 0x82, &body).await;
+        assert_eq!(read(&mut subscriber, 0x90).await, ack);
+        for topic in retained {
+            assert_eq!(read(&mut subscriber, 0x31).await.last(), Some(&topic));
+            if matches!(version, V4) {
+                let replay = read(&mut subscriber, 0x33).await;
+                assert_eq!(replay.last(), Some(&topic));
+                send(&mut subscriber, 0x40, &replay[5..7]).await;
+            }
+        }
+        publish(&mut publisher, b"a/M", 7).await;
+        let live = read(&mut subscriber, 0x32).await;
+        assert_eq!(live.last(), Some(&7));
+        send(&mut subscriber, 0x40, &live[5..7]).await;
+        ping(&mut subscriber).await;
+        disconnect(&mut subscriber).await;
+    }
+}
+
+#[tokio::test]
 async fn duplicate_filters_replay_at_the_qos_granted_to_each_entry() {
     let listeners = start().await;
     let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;

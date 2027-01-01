@@ -44,8 +44,15 @@ and shared subscriptions can read the same log while keeping separate requests.
 When a subscription is caught up, its request waits on the log in parking
 order. Replacing it without a retained replay updates the parked request in
 place. If a replay is due, the router returns the request to the scheduler.
-Replacement also handles requests already scheduled or woken by a PUBLISH
-earlier in the same packet batch.
+If a PUBLISH woke the request earlier in the same packet batch, the router
+reuses that request when scheduling the replacement.
+
+Each connection has a FIFO queue of scheduled requests. A replacement updates
+the request in place, including any new replay, so it keeps its turn. At 32
+or more requests, the first filter lookup or removal builds an ordered map
+keyed by the full subscription filter. Replacing a batch in reverse order
+then takes linear time on average. The index survives scheduling turns while
+the queue is large. Below 16 requests the scheduler returns to a plain queue.
 
 The log normally keeps a FIFO queue and wakes it in bulk on the next append.
 With at least 32 parked requests, the first lookup or removal builds an
