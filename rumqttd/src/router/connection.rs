@@ -1,9 +1,10 @@
-use slab::Slab;
-
-use crate::Filter;
-use crate::protocol::LastWillProperties;
-use crate::{Topic, protocol::LastWill};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bytes::Bytes;
+
+use crate::Topic;
+use crate::protocol::{LastWill, LastWillProperties};
 
 use super::{ConnectionEvents, registration::TakeoverSender};
 
@@ -24,7 +25,8 @@ pub struct Connection {
     /// Seconds to keep state after disconnect. u32::MAX means indefinitely.
     pub(crate) session_expiry_interval: u32,
     /// Subscriptions
-    pub subscriptions: HashSet<Filter>,
+    pub subscriptions: HashSet<Arc<str>>,
+    pub(crate) pending_retained: usize,
     /// Last will of this connection
     pub last_will: Option<LastWill>,
     /// Properties of Last will
@@ -35,8 +37,6 @@ pub struct Connection {
     pub(crate) topic_aliases: HashMap<u16, Topic>,
     /// Topic aliases used by broker
     pub(crate) broker_topic_aliases: Option<BrokerAliases>,
-    /// subscription IDs for a connection
-    pub(crate) subscription_ids: HashMap<Filter, usize>,
 }
 
 impl Connection {
@@ -72,7 +72,7 @@ impl Connection {
             events: ConnectionEvents::default(),
             topic_aliases: HashMap::new(),
             broker_topic_aliases: None,
-            subscription_ids: HashMap::new(),
+            pending_retained: 0,
         }
     }
 
@@ -95,55 +95,33 @@ impl Connection {
     }
 }
 
+/// Outgoing aliases belong to the network connection. Keep each binding
+/// stable until disconnect and send full topic names once the table is full.
 #[derive(Debug)]
 pub(crate) struct BrokerAliases {
-    pub(crate) broker_topic_aliases: HashMap<Filter, u16>,
-    pub(crate) used_aliases: Slab<()>,
-    pub(crate) topic_alias_max: u16,
+    topics: HashMap<Bytes, u16>,
+    maximum: u16,
 }
 
 impl BrokerAliases {
-    fn new(topic_alias_max: u16) -> BrokerAliases {
-        let mut used_aliases = Slab::new();
-        // occupy 0th index as 0 is invalid topic alias
-        assert_eq!(0, used_aliases.insert(()));
-
-        let broker_topic_aliases = HashMap::new();
-
-        BrokerAliases {
-            broker_topic_aliases,
-            used_aliases,
-            topic_alias_max,
+    fn new(maximum: u16) -> Self {
+        Self {
+            topics: HashMap::new(),
+            maximum,
         }
     }
 
-    // unset / remove the alias for topic
-    pub fn remove_alias(&mut self, topic: &str) {
-        if let Some(alias) = self.broker_topic_aliases.remove(topic) {
-            self.used_aliases.remove(alias as usize);
+    pub fn encode(&mut self, topic: &mut Bytes) -> Option<u16> {
+        if let Some(&alias) = self.topics.get(topic) {
+            topic.clear();
+            return Some(alias);
         }
-    }
-
-    // Get alias used for the topic, if it exists
-    pub fn get_alias(&self, topic: &str) -> Option<u16> {
-        self.broker_topic_aliases.get(topic).copied()
-    }
-
-    // Set new alias for a topic and return the alias
-    // returns None if can't set new alias
-    pub fn set_new_alias(&mut self, topic: &str) -> Option<u16> {
-        let alias_to_use = self.used_aliases.insert(());
-
-        // NOTE: maybe we can use self.used_aliases.len()
-        // to check for availability of alias
-        if alias_to_use > self.topic_alias_max as usize {
-            self.used_aliases.remove(alias_to_use);
+        if self.topics.len() >= usize::from(self.maximum) {
             return None;
         }
-
-        let alias_to_use = alias_to_use as u16;
-        self.broker_topic_aliases
-            .insert(topic.to_owned(), alias_to_use);
-        Some(alias_to_use)
+        let alias = self.topics.len() as u16 + 1;
+        // Avoid retaining the entire packet backing a sliced topic.
+        self.topics.insert(Bytes::copy_from_slice(topic), alias);
+        Some(alias)
     }
 }

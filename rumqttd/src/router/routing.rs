@@ -1,8 +1,8 @@
 use super::wills::{PendingWills, Will};
 use crate::protocol::{
     Disconnect, DisconnectReasonCode, Packet, PingResp, PubAck, PubAckReason, PubRec, PubRecReason,
-    PubRel, PubRelReason, Publish, PublishProperties, QoS, SubAck, SubscribeReasonCode, UnsubAck,
-    UnsubAckReason,
+    PubRel, PubRelReason, Publish, PublishProperties, QoS, RetainForwardRule, SubAck,
+    SubscribeReasonCode, UnsubAck, UnsubAckReason,
 };
 use crate::router::Forward;
 use crate::router::alertlog::alert;
@@ -28,8 +28,8 @@ use super::{
     iobufs::{Incoming, IncomingBuffer, Outgoing, OutgoingBuffer},
 };
 use super::{
-    Connection, DataRequest, Event, FilterIdx, MAX_CHANNEL_CAPACITY, MAX_SCHEDULE_ITERATIONS,
-    Meter, Notification, Print, RouterMeter, ShadowRequest, packetid,
+    Connection, DataRequest, Event, MAX_CHANNEL_CAPACITY, MAX_SCHEDULE_ITERATIONS, Meter,
+    Notification, Print, RouterMeter, ShadowRequest, packetid,
 };
 
 #[derive(Error, Debug)]
@@ -89,6 +89,27 @@ pub struct Router {
     pending_wills: PendingWills,
     disconnects: Arc<Disconnects>,
     draining_disconnects: std::vec::IntoIter<(ConnectionId, OutgoingBuffer)>,
+}
+
+// Bound the references a single session can hold while delivery is stalled.
+// The outgoing batch size and Receive Maximum limit different stages.
+const MAX_PENDING_RETAINED: usize = 4096;
+// Leave time for incoming events and forwarding during a burst of expirations.
+const MAX_RETAINED_EXPIRATIONS_PER_TURN: usize = 128;
+
+impl DataRequest {
+    fn replace_options(
+        &mut self,
+        outgoing: &mut Outgoing,
+        qos: QoS,
+        subscription_id: Option<usize>,
+    ) {
+        if self.subscription_id != subscription_id {
+            outgoing.replace_identifier(&self.filter, subscription_id);
+            self.subscription_id = subscription_id;
+        }
+        self.qos = qos as u8;
+    }
 }
 
 impl Router {
@@ -160,18 +181,21 @@ impl Router {
             .next_deadline()
             .into_iter()
             .chain(self.graveyard.next_deadline())
+            .chain(self.datalog.next_retained_deadline())
             .min()
     }
 
     fn run_inner(&mut self, rx: &Receiver<(ConnectionId, Event)>) -> Result<(), RecvError> {
         // Check deadlines even under continuous traffic. When idle, wake
-        // for the earliest Will or session expiry.
+        // for the earliest Will, session expiry or retained message expiry.
         if self.next_deadline().is_some() {
             let now = Instant::now();
             self.expire_sessions(now);
             while let Some(will) = self.pending_wills.pop_due(now) {
                 self.publish_will(will);
             }
+            self.datalog
+                .expire_retained(now, MAX_RETAINED_EXPIRATIONS_PER_TURN);
         }
         if self.consume().is_none() && self.draining_disconnects.len() == 0 {
             let (id, data) = match self.next_deadline() {
@@ -283,10 +307,10 @@ impl Router {
 
     fn release_offline_memberships(&mut self, session: &SessionState) {
         for request in &session.tracker.data_requests {
-            if let Some(group) = self.shared_subscriptions.get_mut(&request.filter) {
+            if let Some(group) = self.shared_subscriptions.get_mut(request.filter.as_ref()) {
                 group.offline -= 1;
                 if group.is_empty() {
-                    self.shared_subscriptions.remove(&request.filter);
+                    self.shared_subscriptions.remove(request.filter.as_ref());
                 }
             }
         }
@@ -369,7 +393,6 @@ impl Router {
         let previous_session = session.is_some();
         let mut ackslog = AckLog::new();
         let tracker = if let Some(session) = session {
-            connection.subscription_ids = session.subscription_ids;
             outgoing.inflight = session.outbound;
             ackslog.recorded = session.inbound;
             session.tracker
@@ -400,9 +423,10 @@ impl Router {
         // Rebuild live indexes with the new slot. Reusing the stored requests
         // preserves cursors and avoids a second retained-message replay.
         for request in &tracker.data_requests {
-            if let Some(group) = self.shared_subscriptions.get_mut(&request.filter) {
+            if let Some(group) = self.shared_subscriptions.get_mut(request.filter.as_ref()) {
                 group.offline -= 1;
             }
+            self.connections[connection_id].pending_retained += request.retained.len();
             self.register_filter(connection_id, request);
         }
         assert_eq!(self.scheduler.add(tracker), connection_id);
@@ -490,11 +514,17 @@ impl Router {
         let mut tracker = self.scheduler.remove(id);
         self.connection_map.remove(&client_id);
         let ackslog = self.ackslog.remove(id);
-        tracker.data_requests.extend(self.datalog.clean(id));
+        // Scheduled requests are already in the tracker. Collect the rest
+        // from the logs this connection actually subscribed to.
+        for filter in &connection.subscriptions {
+            if let Some(request) = self.take_parked(id, filter) {
+                tracker.data_requests.push_back(request);
+            }
+        }
         let expiry = connection.session_expiry_interval;
         for request in &tracker.data_requests {
             if expiry != 0
-                && let Some(group) = self.shared_subscriptions.get_mut(&request.filter)
+                && let Some(group) = self.shared_subscriptions.get_mut(request.filter.as_ref())
             {
                 group.offline += 1;
             }
@@ -519,7 +549,6 @@ impl Router {
             self.graveyard.save_state(
                 SessionState {
                     tracker,
-                    subscription_ids: connection.subscription_ids,
                     inbound: ackslog.recorded,
                     outbound: outgoing.inflight,
                     expires_at: (expiry != u32::MAX)
@@ -652,12 +681,11 @@ impl Router {
                         );
                     };
                 }
-                Packet::Subscribe(mut subscribe, props) => {
-                    let mut return_codes = Vec::new();
+                Packet::Subscribe(subscribe, props) => {
+                    let mut return_codes = Vec::with_capacity(subscribe.filters.len());
                     let pkid = subscribe.pkid;
-                    // let len = s.len();
-
-                    for f in &mut subscribe.filters {
+                    let subscription_id = props.and_then(|p| p.id);
+                    for f in &subscribe.filters {
                         let span =
                             tracing::info_span!("subscribe", topic = f.path, pkid = subscribe.pkid);
                         let _guard = span.enter();
@@ -672,9 +700,6 @@ impl Router {
                             break;
                         }
 
-                        let filter = topic_filter(&f.path);
-                        let subscription_id = props.as_ref().and_then(|p| p.id);
-
                         if subscription_id == Some(0) {
                             error!("Subscription identifier can't be 0");
                             disconnect = true;
@@ -682,25 +707,8 @@ impl Router {
                             break;
                         }
 
-                        let (idx, cursor) = self.datalog.next_native_offset(filter);
-
-                        // in case of shared sub original_filter will be $share/group/topic
-                        // this is because we do want to treat is as diffrent subscription
-                        // and create DataRequest, while using the same datalog of "topic"
-                        // NOTE: topic & $share/group/topic will have same filteridx!
-                        self.prepare_filter(id, cursor, idx, f, subscription_id);
-
-                        let code = match f.qos {
-                            QoS::AtMostOnce => SubscribeReasonCode::QoS0,
-                            QoS::AtLeastOnce => SubscribeReasonCode::QoS1,
-                            QoS::ExactlyOnce => SubscribeReasonCode::QoS2,
-                        };
-
-                        return_codes.push(code);
+                        return_codes.push(self.prepare_filter(id, f, subscription_id));
                     }
-
-                    // let meter = &mut self.ibufs.get_mut(id).unwrap().meter;
-                    // meter.total_size += len;
 
                     let suback = SubAck { pkid, return_codes };
                     let ackslog = self.ackslog.get_mut(id).unwrap();
@@ -711,21 +719,15 @@ impl Router {
                     let mut reasons = Vec::with_capacity(unsubscribe.filters.len());
                     for filter in &unsubscribe.filters {
                         let connection = &mut self.connections[id];
-                        if !connection.subscriptions.remove(filter) {
+                        let Some(path) = connection.subscriptions.take(filter.as_str()) else {
                             reasons.push(UnsubAckReason::NoSubscriptionExisted);
                             continue;
-                        }
-                        connection.subscription_ids.remove(filter);
-                        if let Some(aliases) = &mut connection.broker_topic_aliases {
-                            aliases.remove_alias(filter);
-                        }
+                        };
                         self.unregister_filter(id, filter);
                         self.ibufs[id].meter.unregister_subscription(filter);
-                        self.scheduler.untrack(id, filter);
-                        self.datalog.remove_waiter(id, topic_filter(filter), filter);
-                        // A PUBLISH earlier in this batch may already have woken it.
-                        self.notifications
-                            .retain(|(owner, request)| *owner != id || &request.filter != filter);
+                        if let Some(request) = self.take_request(id, &path) {
+                            self.connections[id].pending_retained -= request.retained.len();
+                        }
                         reasons.push(UnsubAckReason::Success);
                     }
                     self.ackslog[id].unsuback(UnsubAck {
@@ -882,14 +884,16 @@ impl Router {
         let filter = &request.filter;
         let connection = &mut self.connections[id];
         connection.subscriptions.insert(filter.clone());
-        self.ibufs[id].meter.register_subscription(filter.clone());
+        self.ibufs[id]
+            .meter
+            .register_subscription(filter.to_string());
         self.subscription_map
-            .entry(filter.clone())
+            .entry(filter.to_string())
             .or_default()
             .insert(id);
         if shared_filter(filter).is_some() {
             self.shared_subscriptions
-                .entry(filter.clone())
+                .entry(filter.to_string())
                 .or_insert_with(|| {
                     SharedGroup::new(
                         request.cursor,
@@ -915,43 +919,107 @@ impl Router {
         }
     }
 
+    fn take_parked(&mut self, id: ConnectionId, filter: &Arc<str>) -> Option<DataRequest> {
+        self.datalog
+            .waiters_mut(topic_filter(filter))?
+            .remove(id, filter)
+    }
+
+    // A subscription owns one request. It can be scheduled, parked, or
+    // woken by a PUBLISH earlier in the current batch of device packets.
+    fn take_request(&mut self, id: ConnectionId, filter: &Arc<str>) -> Option<DataRequest> {
+        self.scheduler
+            .untrack(id, filter)
+            .or_else(|| self.take_parked(id, filter))
+            .or_else(|| {
+                let pos = self
+                    .notifications
+                    .iter()
+                    .position(|(owner, request)| *owner == id && request.filter == *filter)?;
+                self.notifications.remove(pos).map(|(_, request)| request)
+            })
+    }
+
     fn prepare_filter(
         &mut self,
         id: ConnectionId,
-        cursor: Offset,
-        filter_idx: FilterIdx,
         filter: &protocol::Filter,
         subscription_id: Option<usize>,
-    ) {
-        let connection = &mut self.connections[id];
-        if let Some(identifier) = subscription_id {
-            connection
-                .subscription_ids
-                .insert(filter.path.clone(), identifier);
-        } else {
-            connection.subscription_ids.remove(&filter.path);
-        }
-        if connection.subscriptions.contains(&filter.path) {
-            return;
-        }
-        let request = DataRequest {
-            filter: filter.path.clone(),
-            filter_idx,
-            qos: filter.qos as u8,
-            cursor,
-            read_count: 0,
-            max_count: 100,
-            retained: if shared_filter(&filter.path).is_none() {
-                self.datalog
-                    .read_retained_messages(&filter.path, Instant::now())
-            } else {
-                Vec::new()
-            },
+    ) -> SubscribeReasonCode {
+        let connection = &self.connections[id];
+        let existing = connection.subscriptions.get(filter.path.as_str());
+        let replacing = existing.is_some();
+        let replay = match filter.retain_forward_rule {
+            RetainForwardRule::OnEverySubscribe => true,
+            RetainForwardRule::OnNewSubscribe => !replacing,
+            RetainForwardRule::Never => false,
         };
-        self.register_filter(id, &request);
+
+        // Check the whole filter before modifying any existing subscription.
+        // Stop at the first excess match, even for a very broad wildcard.
+        let mut snapshot = if replay && shared_filter(&filter.path).is_none() {
+            let available = MAX_PENDING_RETAINED - connection.pending_retained;
+            let Some(snapshot) =
+                self.datalog
+                    .retained_snapshot(&filter.path, filter.qos, available, Instant::now())
+            else {
+                return SubscribeReasonCode::QuotaExceeded;
+            };
+            snapshot
+        } else {
+            VecDeque::new()
+        };
+
+        let granted = match filter.qos {
+            QoS::AtMostOnce => SubscribeReasonCode::QoS0,
+            QoS::AtLeastOnce => SubscribeReasonCode::QoS1,
+            QoS::ExactlyOnce => SubscribeReasonCode::QoS2,
+        };
+        // A parked request is already caught up. With no replay to send,
+        // replacing its options should leave its position in the queue intact.
+        if snapshot.is_empty()
+            && let Some(path) = existing
+            && let Some(request) = self
+                .datalog
+                .waiters_mut(topic_filter(path))
+                .and_then(|waiters| waiters.get_mut(id, path))
+        {
+            request.replace_options(&mut self.obufs[id], filter.qos, subscription_id);
+            return granted;
+        }
+
+        let previous = existing
+            .cloned()
+            .and_then(|path| self.take_request(id, &path));
+        self.connections[id].pending_retained += snapshot.len();
+        let request = if let Some(mut request) = previous {
+            request.replace_options(&mut self.obufs[id], filter.qos, subscription_id);
+            if request.retained.is_empty() {
+                request.retained = snapshot;
+            } else {
+                request.retained.append(&mut snapshot);
+            }
+            request
+        } else {
+            let (filter_idx, cursor) = self.datalog.next_native_offset(topic_filter(&filter.path));
+            DataRequest {
+                filter: Arc::from(filter.path.as_str()),
+                subscription_id,
+                filter_idx,
+                qos: filter.qos as u8,
+                cursor,
+                read_count: 0,
+                max_count: 100,
+                retained: snapshot,
+            }
+        };
+        if !replacing {
+            self.register_filter(id, &request);
+        }
         self.scheduler.track(id, request);
         self.scheduler.reschedule(id, ScheduleReason::NewFilter);
         debug_assert!(self.scheduler.check_tracker_duplicates(id).is_none());
+        granted
     }
 
     /// When a connection is ready, it should sweep native data from 'datalog',
@@ -1010,7 +1078,7 @@ impl Router {
                 }
             };
 
-            let shared_group = self.shared_subscriptions.get_mut(&request.filter);
+            let shared_group = self.shared_subscriptions.get_mut(request.filter.as_ref());
 
             match forward_device_data(
                 id,
@@ -1032,7 +1100,7 @@ impl Router {
                     break;
                 }
                 ConsumeStatus::FilterCaughtup => {
-                    let filter = &request.filter;
+                    let filter = request.filter.as_ref();
                     trace!(filter, "Filter caughtup {filter}, parking connection");
 
                     // When all the data in the log is caught up, current request is
@@ -1290,64 +1358,95 @@ fn forward_device_data(
         request.filter, request.cursor.0, request.cursor.1
     );
 
-    let mut inflight_slots = if request.qos != 0 {
-        // for qos 1 & 2
-        let len = outgoing.free_slots();
-        if len == 0 {
-            trace!("Aborting read from datalog: inflight capacity reached");
-            return ConsumeStatus::InflightFull;
-        }
-
-        len as u64
-    } else {
-        datalog.config.max_outgoing_packet_count
-    };
-
-    if shared_group
-        .as_ref()
-        .is_some_and(|g| g.strategy == Strategy::RoundRobin)
-    {
-        // only read one message in case of round robin
-        // so that messages get equally distributed!
-        inflight_slots = 1;
-    }
-
-    let mut publishes = Vec::new();
-
-    // Use a single instant to filter the batch and encode its remaining lifetime.
     let now = Instant::now();
-    if !request.retained.is_empty() {
-        while inflight_slots > 0 {
-            let Some(data) = request.retained.pop() else {
+    let mut publishes = Vec::new();
+    // A replacement replay belongs between the live records already in the
+    // log and those appended later. Account for rotation before limiting the
+    // read, since the store will skip any segments that have been evicted.
+    let (cursor, live_limit) = match request.retained.front() {
+        Some(delivery) => {
+            let cursor = request
+                .cursor
+                .max(datalog.first_native_offset(request.filter_idx));
+            (cursor, delivery.replay_at.saturating_sub(cursor.1))
+        }
+        None => (request.cursor, u64::MAX),
+    };
+    let (start, next, caughtup) = if live_limit == 0 {
+        // Each replay has its own effective QoS. Only QoS 1 and 2 consume
+        // send quota, even when several SUBSCRIBEs share the same filter.
+        let mut slots = outgoing.free_slots();
+        while (publishes.len() as u64) < datalog.config.max_outgoing_packet_count {
+            let Some(delivery) = request.retained.front() else {
                 break;
             };
-            if !data.expiry.expired(now) {
-                publishes.push((std::sync::Arc::unwrap_or_clone(data), None));
-                inflight_slots -= 1;
+            if delivery.replay_at > cursor.1 {
+                break;
+            }
+            let expired = delivery.data.expiry.expired(now);
+            if !expired && delivery.qos != QoS::AtMostOnce {
+                if slots == 0 {
+                    if publishes.is_empty() {
+                        return ConsumeStatus::InflightFull;
+                    }
+                    break;
+                }
+                slots -= 1;
+            }
+            let delivery = request.retained.pop_front().unwrap();
+            connection.pending_retained -= 1;
+            if !expired {
+                let mut data = Arc::unwrap_or_clone(delivery.data);
+                data.publish.qos = delivery.qos;
+                publishes.push((data, None));
             }
         }
         if request.retained.is_empty() {
-            // Parked requests can outlive a large retained snapshot.
-            request.retained = Vec::new();
+            request.retained = VecDeque::new();
         }
-    }
-
-    let (start, next, caughtup) = if inflight_slots == 0 {
-        // Revisit the log after the retained batch has drained.
-        (request.cursor, request.cursor, false)
+        // Schedule the log separately with the current subscription's QoS.
+        (cursor, cursor, false)
     } else {
+        let mut count = if request.qos == 0 {
+            datalog.config.max_outgoing_packet_count
+        } else {
+            let slots = outgoing.free_slots();
+            if slots == 0 {
+                // A replacement can reschedule a parked filter. Pausing the
+                // whole connection here would also block unrelated QoS 0.
+                if request.retained.is_empty() && datalog.is_caught_up(request.filter_idx, cursor) {
+                    return ConsumeStatus::FilterCaughtup;
+                }
+                return ConsumeStatus::InflightFull;
+            }
+            slots as u64
+        };
+        if shared_group
+            .as_ref()
+            .is_some_and(|g| g.strategy == Strategy::RoundRobin)
+        {
+            count = 1;
+        }
         let (position, records) =
-            match datalog.native_readv(request.filter_idx, request.cursor, inflight_slots, now) {
+            match datalog.native_readv(request.filter_idx, cursor, count.min(live_limit), now) {
                 Ok(v) => v,
                 Err(e) => {
                     error!(error = ?e, "Failed to read from commitlog {}", e);
                     return ConsumeStatus::FilterCaughtup;
                 }
             };
-        publishes.extend(records.into_iter().map(|(p, offset)| (p, Some(offset))));
+        let max_qos = protocol::qos(request.qos).unwrap();
+        publishes.extend(records.into_iter().map(|(mut data, offset)| {
+            if data.publish.qos > max_qos {
+                data.publish.qos = max_qos;
+            }
+            (data, Some(offset))
+        }));
         match position {
             Position::Next { start, end } => (start, end, false),
-            Position::Done { start, end } => (start, end, true),
+            // A replay at the tail still needs a turn, even if every live
+            // record in this read expired.
+            Position::Done { start, end } => (start, end, request.retained.is_empty()),
         }
     };
 
@@ -1387,7 +1486,6 @@ fn forward_device_data(
         publishes.len()
     );
 
-    let max_qos = protocol::qos(request.qos).unwrap();
     request.read_count += publishes.len();
     request.cursor = next;
     let status = if caughtup {
@@ -1406,22 +1504,6 @@ fn forward_device_data(
         return status;
     }
 
-    let broker_topic_aliases = &mut connection.broker_topic_aliases;
-    let mut topic_alias = broker_topic_aliases
-        .as_ref()
-        .and_then(|aliases| aliases.get_alias(&request.filter));
-
-    let topic_alias_already_exists = topic_alias.is_some();
-
-    // if topic alias doesn't exists, try creating new one!
-    if !topic_alias_already_exists {
-        topic_alias = broker_topic_aliases
-            .as_mut()
-            .and_then(|broker_aliases| broker_aliases.set_new_alias(&request.filter))
-    }
-
-    let subscription_id = connection.subscription_ids.get(&request.filter);
-
     // Fill and notify device data
     let forwards = publishes.into_iter().map(|(data, offset)| {
         let PublishData {
@@ -1430,13 +1512,10 @@ fn forward_device_data(
             expiry,
         } = data;
         expiry.apply(&mut properties, now);
-        if publish.qos > max_qos {
-            publish.qos = max_qos;
-        }
 
         // DUP describes delivery on this connection only.
         publish.dup = false;
-        if let Some(&subscription_id) = subscription_id {
+        if let Some(subscription_id) = request.subscription_id {
             // create new props if not already exists
             let mut props = properties.unwrap_or_default();
             props.subscription_identifiers.push(subscription_id);
@@ -1454,7 +1533,11 @@ fn forward_device_data(
         )
     });
 
-    let (len, inflight) = outgoing.push_forwards(forwards, topic_alias, topic_alias_already_exists);
+    let (len, inflight) = outgoing.push_forwards(
+        forwards,
+        &request.filter,
+        connection.broker_topic_aliases.as_mut(),
+    );
 
     debug!(
         inflight_count = inflight,
@@ -1555,9 +1638,8 @@ fn print_status(router: &mut Router, metrics: Print) {
         Print::Waiters(filter) => {
             if let Some(waiters) = router.datalog.waiters(&filter) {
                 let v: Vec<(String, DataRequest)> = waiters
-                    .waiters()
                     .iter()
-                    .map(|(id, request)| (router.obufs[*id].client_id.clone(), request.clone()))
+                    .map(|(id, request)| (router.obufs[id].client_id.clone(), request.clone()))
                     .collect();
 
                 println!("{v:#?}");
@@ -1638,6 +1720,125 @@ mod registration_tests {
                 ..Default::default()
             },
         )
+    }
+
+    fn registered_router(v5: bool) -> (Router, RemoteRegistration) {
+        let mut router = router();
+        let (tx, rx) = bounded(1);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut setup = std::pin::pin!(LinkBuilder::new("client", tx).build_remote(v5, deadline()));
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        let (id, event) = rx.try_recv().unwrap();
+        router.events(id, event);
+        let Poll::Ready(Ok(link)) = setup.poll(&mut cx) else {
+            panic!("expected registration");
+        };
+        (router, link)
+    }
+
+    fn subscribe(qos: QoS) -> Packet {
+        Packet::Subscribe(
+            protocol::Subscribe {
+                pkid: 1,
+                filters: vec![protocol::Filter {
+                    path: "a/+".into(),
+                    qos,
+                    nolocal: false,
+                    preserve_retain: false,
+                    retain_forward_rule: RetainForwardRule::OnEverySubscribe,
+                }],
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn replay_boundaries_survive_segment_eviction() {
+        for v5 in [false, true] {
+            let (mut router, link) = registered_router(v5);
+            let id = link.rx.id();
+            // The first retained value fills the only segment. Its live
+            // record rotates out, but both snapshots still have a place.
+            let first = Publish::new("a/b".to_owned(), "x".repeat(1024), true);
+            link.tx.buffer().extend([
+                subscribe(QoS::AtMostOnce),
+                Packet::Publish(first, None),
+                subscribe(QoS::AtMostOnce),
+                Packet::Publish(Publish::new("a/b", "y", true), None),
+                subscribe(QoS::AtMostOnce),
+                Packet::Publish(Publish::new("a/b", "z", false), None),
+            ]);
+            router.handle_device_payload(id);
+            router.consume().unwrap();
+            let outgoing = router.obufs[id].data_buffer.lock();
+            let deliveries: Vec<_> = outgoing
+                .iter()
+                .filter_map(|n| match n {
+                    Notification::Forward(f) => Some((f.publish.payload[0], f.publish.retain)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                deliveries,
+                [(b'x', true), (b'y', false), (b'y', true), (b'z', false)]
+            );
+            assert_eq!(router.connections[id].pending_retained, 0);
+        }
+    }
+
+    #[test]
+    fn replacement_without_replay_updates_the_parked_request_before_scheduling() {
+        for v5 in [false, true] {
+            let (mut router, link) = registered_router(v5);
+            let id = link.rx.id();
+            link.tx.buffer().push_back(subscribe(QoS::AtMostOnce));
+            router.handle_device_payload(id);
+            router.consume().unwrap();
+
+            link.tx.buffer().push_back(subscribe(QoS::AtLeastOnce));
+            router.handle_device_payload(id);
+            // The SUBACK still needs a turn, but the data request does not.
+            assert!(router.scheduler.trackers[id].data_requests.is_empty());
+            let mut parked = router.datalog.waiters("a/+").unwrap().iter();
+            let (owner, request) = parked.next().unwrap();
+            assert_eq!(owner, id);
+            assert_eq!(request.qos, 1);
+            assert!(parked.next().is_none());
+        }
+    }
+
+    #[test]
+    fn replacement_reuses_a_waiter_woken_in_the_same_packet_batch() {
+        for v5 in [false, true] {
+            let (mut router, link) = registered_router(v5);
+            let id = link.rx.id();
+            link.tx.buffer().push_back(subscribe(QoS::AtMostOnce));
+            router.handle_device_payload(id);
+            router.consume().unwrap();
+
+            // The PUBLISH moves the request from the log to notifications.
+            // SUBSCRIBE must find it there before the batch drains.
+            let mut publish = Publish::new("a/b", "queued", false);
+            publish.qos = QoS::AtLeastOnce;
+            publish.pkid = 2;
+            link.tx
+                .buffer()
+                .extend([Packet::Publish(publish, None), subscribe(QoS::AtLeastOnce)]);
+            router.handle_device_payload(id);
+            assert_eq!(router.scheduler.trackers[id].data_requests.len(), 1);
+            router.consume().unwrap();
+            let outgoing = router.obufs[id].data_buffer.lock();
+            let mut forwards = outgoing.iter().filter_map(|n| match n {
+                Notification::Forward(f) => Some(&f.publish),
+                _ => None,
+            });
+            let delivery = forwards.next().unwrap();
+            assert_eq!(delivery.qos, QoS::AtLeastOnce);
+            assert_eq!(delivery.payload, "queued");
+            assert!(forwards.next().is_none());
+            let parked = router.datalog.waiters("a/+").unwrap();
+            assert_eq!(parked.iter().count(), 1);
+        }
     }
 
     #[cfg(not(feature = "allow-duplicate-clientid"))]

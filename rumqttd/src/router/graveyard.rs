@@ -105,7 +105,6 @@ pub struct SessionState {
     pub expires_at: Option<Instant>,
     // Each request contains the full subscription filter and its read cursor.
     pub tracker: Tracker,
-    pub subscription_ids: HashMap<String, usize>,
     pub inbound: PendingQos2,
     pub outbound: Inflight,
 }
@@ -125,7 +124,6 @@ mod tests {
                 SessionState {
                     expires_at: Some(deadline),
                     tracker: Tracker::new("p".into()),
-                    subscription_ids: HashMap::new(),
                     inbound: PendingQos2::new(),
                     outbound: Inflight::default(),
                 },

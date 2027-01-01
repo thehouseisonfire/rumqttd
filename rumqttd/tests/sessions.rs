@@ -5,7 +5,7 @@ use support::{
     Version::{V4, V5},
     *,
 };
-use tokio::net::TcpStream;
+use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 async fn persistent(addr: SocketAddr, version: Version, id: u8, expiry: u32) -> TcpStream {
     if matches!(version, V4) {
@@ -30,7 +30,7 @@ async fn subscribe_filter(
     stream: &mut TcpStream,
     version: Version,
     filter: &str,
-    qos: u8,
+    options: u8,
     identifier: Option<u8>,
 ) {
     let mut body = vec![0, 1];
@@ -42,7 +42,8 @@ async fn subscribe_filter(
     }
     body.extend((filter.len() as u16).to_be_bytes());
     body.extend(filter.as_bytes());
-    body.push(qos);
+    body.push(options);
+    let qos = options & 3;
     send(stream, 0x82, &body).await;
     let ack = read(stream, 0x90).await;
     match version {
@@ -72,6 +73,367 @@ async fn publish(stream: &mut TcpStream, topic: &[u8; 3], value: u8) {
     body.extend([0, 7, value]);
     send(stream, 0x32, &body).await;
     assert_eq!(read(stream, 0x40).await, [0, 7]);
+}
+
+#[tokio::test]
+async fn replacing_a_subscription_changes_qos_and_clears_the_old_identifier() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    for (version, addr) in [(V4, listeners.v4), (V5, listeners.v5)] {
+        for filter in ["a/+", "$share/g/a/+"] {
+            let mut subscriber = connect(addr, version, b's', true, false).await;
+            subscribe_filter(&mut subscriber, version, filter, 0, Some(77)).await;
+            publish(&mut publisher, b"a/b", 1).await;
+            let first = read(&mut subscriber, 0x30).await;
+            match version {
+                V4 => assert_eq!(first, b"\x00\x03a/b\x01"),
+                V5 => assert_eq!(first, b"\x00\x03a/b\x02\x0b\x4d\x01"),
+            }
+
+            subscribe_filter(&mut subscriber, version, filter, 1, None).await;
+            publish(&mut publisher, b"a/b", 2).await;
+            let second = read(&mut subscriber, 0x32).await;
+            match version {
+                V4 => assert_eq!(&second[7..], [2]),
+                V5 => assert_eq!(&second[7..], [0, 2]),
+            }
+            send(&mut subscriber, 0x40, &second[5..7]).await;
+
+            subscribe_filter(&mut subscriber, version, filter, 0, None).await;
+            publish(&mut publisher, b"a/b", 3).await;
+            assert_eq!(read(&mut subscriber, 0x30).await.last(), Some(&3));
+            ping(&mut subscriber).await;
+            disconnect(&mut subscriber).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn reverse_replacements_keep_parked_ordinary_and_shared_filters_independent() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let addr = match version {
+            V4 => listeners.v4,
+            V5 => listeners.v5,
+        };
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let mut clients = Vec::new();
+        // All 36 requests park on the same log. The shared paths must
+        // remain distinct from each connection's ordinary subscription.
+        for id in b'A'..=b'L' {
+            let mut client = persistent(addr, version, id, 60).await;
+            for path in ["a/+", "$share/g/a/+", "$share/h/a/+"] {
+                subscribe_filter(&mut client, version, path, 0, None).await;
+            }
+            clients.push((id, client));
+        }
+        let options = match version {
+            V4 => 1,
+            V5 => 0x21, // QoS 1, Retain Handling 2
+        };
+        for (id, client) in clients.iter_mut().rev() {
+            subscribe_filter(client, version, "a/+", options, Some(*id)).await;
+        }
+
+        // Resume one member in a different slot while the log is still idle.
+        let (id, client) = &mut clients[0];
+        disconnect(client).await;
+        let mut other = connect(addr, version, b'o', true, false).await;
+        *client = connect(addr, version, *id, false, true).await;
+        for (_, client) in &mut clients {
+            unsubscribe(client, version, "$share/g/a/+").await;
+            unsubscribe(client, version, "$share/h/a/+").await;
+        }
+        publish(&mut publisher, b"a/b", b'x').await;
+        for (id, mut client) in clients {
+            let body = read(&mut client, 0x32).await;
+            match version {
+                V4 => assert_eq!(&body[7..], [b'x']),
+                V5 => assert_eq!(&body[7..], [2, 0x0b, id, b'x']),
+            }
+            send(&mut client, 0x40, &body[5..7]).await;
+            ping(&mut client).await;
+        }
+        ping(&mut other).await;
+    }
+}
+
+#[tokio::test]
+async fn retain_handling_controls_initial_and_replacement_delivery() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    send(&mut publisher, 0x33, b"\x00\x03a/b\x00\x01saved").await;
+    assert_eq!(read(&mut publisher, 0x40).await, [0, 1]);
+
+    for (version, addr, options, first, repeat) in [
+        (V4, listeners.v4, 0, true, true),
+        (V5, listeners.v5, 0, true, true),
+        (V5, listeners.v5, 0x10, true, false),
+        (V5, listeners.v5, 0x20, false, false),
+    ] {
+        let mut subscriber = connect(addr, version, b's', true, false).await;
+        for replay in [first, repeat] {
+            subscribe_filter(&mut subscriber, version, "a/+", options, None).await;
+            if replay {
+                assert!(read(&mut subscriber, 0x31).await.ends_with(b"saved"));
+            }
+            ping(&mut subscriber).await;
+        }
+        disconnect(&mut subscriber).await;
+    }
+
+    // A shared subscription uses the same log but never replays retained data.
+    let mut shared = connect(listeners.v5, V5, b'g', true, false).await;
+    for _ in 0..2 {
+        subscribe_filter(&mut shared, V5, "$share/g/a/+", 0, None).await;
+        ping(&mut shared).await;
+    }
+}
+
+async fn retain(publisher: &mut TcpStream, topic: u8) {
+    send(publisher, 0x33, &[0, 3, b'a', b'/', topic, 0, 1, topic]).await;
+    assert_eq!(read(publisher, 0x40).await, [0, 1]);
+}
+
+#[tokio::test]
+async fn duplicate_filters_replay_at_the_qos_granted_to_each_entry() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    retain(&mut publisher, b'b').await;
+    retain(&mut publisher, b'c').await;
+    // Only a/b has a match among the requested filters. The missing a/d
+    // still gets a SUBACK entry and the unrelated a/c must never replay.
+    let mut v4 = connect(listeners.v4, V4, b'4', true, false).await;
+    send(
+        &mut v4,
+        0x82,
+        b"\x00\x01\x00\x03a/b\x00\x00\x03a/b\x01\x00\x03a/d\x00",
+    )
+    .await;
+    assert_eq!(read(&mut v4, 0x90).await, [0, 1, 0, 1, 0]);
+    assert_eq!(read(&mut v4, 0x31).await, b"\x00\x03a/bb");
+    let second = read(&mut v4, 0x33).await;
+    assert_eq!(second.last(), Some(&b'b'));
+    send(&mut v4, 0x40, &second[5..7]).await;
+    ping(&mut v4).await;
+
+    // MQTT 5 requests replay only for the first (QoS 0) entry.
+    let mut v5 = connect(listeners.v5, V5, b'5', true, false).await;
+    send(
+        &mut v5,
+        0x82,
+        b"\x00\x01\x00\x00\x03a/b\x00\x00\x03a/b\x21\x00\x03a/d\x00",
+    )
+    .await;
+    assert_eq!(read(&mut v5, 0x90).await, [0, 1, 0, 0, 1, 0]);
+    assert_eq!(read(&mut v5, 0x31).await, b"\x00\x03a/b\x00b");
+    ping(&mut v5).await;
+    publish(&mut publisher, b"a/b", 3).await;
+    assert_eq!(read(&mut v5, 0x32).await.last(), Some(&3));
+}
+
+#[tokio::test]
+async fn wildcard_replays_resolve_each_alias_to_its_concrete_topic() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    for topic in *b"bc" {
+        retain(&mut publisher, topic).await;
+    }
+    let mut subscriber = TcpStream::connect(listeners.v5).await.unwrap();
+    // Session expiry 60 seconds and Topic Alias Maximum 2.
+    send(
+        &mut subscriber,
+        0x10,
+        b"\x00\x04MQTT\x05\x02\x00\x1e\x08\x11\x00\x00\x00\x3c\x22\x00\x02\x00\x01s",
+    )
+    .await;
+    assert_eq!(&read(&mut subscriber, 0x20).await[..2], [0, 0]);
+    let mut aliases = [None; 2];
+    for first in [true, false] {
+        subscribe_filter(&mut subscriber, V5, "a/+", 0, None).await;
+        for _ in 0..2 {
+            let body = read(&mut subscriber, 0x31).await;
+            let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+            let props = &body[2 + len..];
+            assert_eq!(&props[..3], [3, 0x23, 0]);
+            let slot = &mut aliases[usize::from(props[3] - 1)];
+            if first {
+                assert_eq!(len, 3);
+                assert_eq!(&body[2..4], b"a/");
+                assert!(slot.replace(body[4]).is_none());
+            } else {
+                assert_eq!(len, 0);
+            }
+            assert_eq!(*slot, Some(props[4]));
+        }
+    }
+    // With the table full a new topic must still carry its name.
+    publish(&mut publisher, b"a/d", b'd').await;
+    assert_eq!(read(&mut subscriber, 0x30).await, b"\x00\x03a/d\x00d");
+
+    // The wire copy uses the alias. A resumed connection has no such binding.
+    subscribe_filter(&mut subscriber, V5, "a/+", 0x21, None).await;
+    publish(&mut publisher, b"a/b", 7).await;
+    let aliased = read(&mut subscriber, 0x32).await;
+    assert_eq!(&aliased[..2], [0, 0]);
+    assert_eq!(aliases[usize::from(aliased[7] - 1)], Some(b'b'));
+    disconnect(&mut subscriber).await;
+    let mut resumed = connect(listeners.v5, V5, b's', false, true).await;
+    let replay = read(&mut resumed, 0x3a).await;
+    assert_eq!(&replay[..5], b"\x00\x03a/b");
+    assert_eq!(&replay[5..7], &aliased[2..4]);
+    assert_eq!(&replay[7..], [0, 7]);
+    send(&mut resumed, 0x40, &replay[5..7]).await;
+}
+
+#[tokio::test]
+async fn retained_retransmission_keeps_packet_id_and_uses_replacement_identifier() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    retain(&mut publisher, b'b').await;
+    let mut subscriber = limited(listeners.v5, 1, false).await;
+    subscribe_filter(&mut subscriber, V5, "a/+", 1, Some(17)).await;
+    let first = read(&mut subscriber, 0x33).await;
+    assert_eq!(&first[7..], [2, 0x0b, 17, b'b']);
+    subscribe_filter(&mut subscriber, V5, "a/+", 0, Some(42)).await;
+    assert_eq!(&read(&mut subscriber, 0x31).await[5..], [2, 0x0b, 42, b'b']);
+    disconnect(&mut subscriber).await;
+    let mut resumed = limited(listeners.v5, 1, true).await;
+    let replay = read(&mut resumed, 0x3b).await;
+    assert_eq!(&replay[..7], &first[..7]);
+    assert_eq!(&replay[7..], [2, 0x0b, 42, b'b']);
+    send(&mut resumed, 0x40, &first[5..7]).await;
+    ping(&mut resumed).await;
+}
+
+#[tokio::test]
+async fn replacement_updates_only_the_matching_subscription_on_replay() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    let mut subscriber = limited(listeners.v5, 2, false).await;
+    // The filters overlap and intentionally share an identifier.
+    for filter in ["a/+", "a/b"] {
+        subscribe_filter(&mut subscriber, V5, filter, 1, Some(17)).await;
+    }
+    publish(&mut publisher, b"a/b", 1).await;
+    let first = read(&mut subscriber, 0x32).await;
+    let second = read(&mut subscriber, 0x32).await;
+    subscribe_filter(&mut subscriber, V5, "a/+", 1, None).await;
+    disconnect(&mut subscriber).await;
+
+    let mut resumed = limited(listeners.v5, 2, true).await;
+    let mut properties = Vec::new();
+    for original in [first, second] {
+        let replay = read(&mut resumed, 0x3a).await;
+        assert_eq!(&replay[..7], &original[..7]);
+        properties.push(replay[7..].to_vec());
+        send(&mut resumed, 0x40, &replay[5..7]).await;
+    }
+    properties.sort();
+    assert_eq!(properties, [vec![0, 1], vec![2, 0x0b, 17, 1]]);
+    ping(&mut resumed).await;
+}
+
+#[tokio::test]
+async fn pending_replay_keeps_its_qos_and_waits_for_quota_after_downgrade() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    for topic in *b"bc" {
+        retain(&mut publisher, topic).await;
+    }
+    let mut subscriber = limited(listeners.v5, 1, false).await;
+    subscribe_filter(&mut subscriber, V5, "a/+", 1, None).await;
+    let first = read(&mut subscriber, 0x33).await;
+    // No new snapshot, and the second original match still requires a slot.
+    subscribe_filter(&mut subscriber, V5, "a/+", 0x20, None).await;
+    ping(&mut subscriber).await;
+    send(&mut subscriber, 0x40, &first[5..7]).await;
+    let second = read(&mut subscriber, 0x33).await;
+    assert_ne!(first.last(), second.last());
+    publish(&mut publisher, b"a/d", 3).await;
+    assert_eq!(read(&mut subscriber, 0x30).await, b"\x00\x03a/d\x00\x03");
+    send(&mut subscriber, 0x40, &second[5..7]).await;
+    ping(&mut subscriber).await;
+}
+
+#[tokio::test]
+async fn replay_limit_rejects_only_the_excess_filter_and_survives_resumption() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    // 128 distinct topics per wildcard snapshot.
+    for n in 0..128 {
+        let mut body = b"\x00\x05".to_vec();
+        body.extend(format!("a/{n:03}").as_bytes());
+        body.extend([0, 1, 1]);
+        send(&mut publisher, 0x33, &body).await;
+        assert_eq!(read(&mut publisher, 0x40).await, [0, 1]);
+    }
+    for (version, addr) in [(V4, listeners.v4), (V5, listeners.v5)] {
+        let mut subscriber = match version {
+            V4 => connect(addr, V4, b'4', true, false).await,
+            V5 => limited(addr, 1, false).await,
+        };
+        subscribe_filter(&mut subscriber, version, "a/+", 1, Some(17)).await;
+        let first = read(&mut subscriber, 0x33).await;
+        if matches!(version, V4) {
+            for _ in 1..100 {
+                read(&mut subscriber, 0x33).await;
+            }
+        }
+        for _ in 1..32 {
+            subscribe_filter(&mut subscriber, version, "a/+", 1, Some(17)).await;
+        }
+        if matches!(version, V5) {
+            disconnect(&mut subscriber).await;
+            subscriber = limited(addr, 1, true).await;
+            assert_eq!(read(&mut subscriber, 0x3b).await, first);
+        }
+        let mut body = vec![0, 2];
+        if matches!(version, V5) {
+            body.extend([2, 0x0b, 42]);
+        }
+        body.extend(b"\x00\x03a/+\x00\x00\x01z\x00");
+        send(&mut subscriber, 0x82, &body).await;
+        let ack = read(&mut subscriber, 0x90).await;
+        match version {
+            V4 => assert_eq!(ack, [0, 2, 0x80, 0]),
+            V5 => assert_eq!(ack, [0, 2, 0, 0x97, 0]),
+        }
+        ping(&mut subscriber).await;
+        send(&mut subscriber, 0x40, &first[7..9]).await;
+        let next = read(&mut subscriber, 0x33).await;
+        if matches!(version, V5) {
+            assert_eq!(&next[9..], [2, 0x0b, 17, 1]);
+        }
+        unsubscribe(&mut subscriber, version, "a/+").await;
+        subscribe_filter(&mut subscriber, version, "a/+", 1, None).await;
+        disconnect(&mut subscriber).await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_preserves_inflight_and_unread_messages_across_resumption() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    let mut subscriber = limited(listeners.v5, 1, false).await;
+    subscribe_filter(&mut subscriber, V5, "a/+", 1, Some(17)).await;
+    publish(&mut publisher, b"a/b", 1).await;
+    let first = read(&mut subscriber, 0x32).await;
+    assert_eq!(&first[7..], [2, 0x0b, 17, 1]);
+
+    // The first PUBLISH occupies the only slot. The second is still in the log.
+    publish(&mut publisher, b"a/b", 2).await;
+    subscribe_filter(&mut subscriber, V5, "a/+", 1, Some(42)).await;
+    disconnect(&mut subscriber).await;
+    let mut resumed = limited(listeners.v5, 1, true).await;
+    let replay = read(&mut resumed, 0x3a).await;
+    assert_eq!(&replay[..7], &first[..7]);
+    assert_eq!(&replay[7..], [2, 0x0b, 42, 1]);
+    send(&mut resumed, 0x40, &first[5..7]).await;
+    let second = read(&mut resumed, 0x32).await;
+    assert_eq!(&second[7..], [2, 0x0b, 42, 2]);
+    send(&mut resumed, 0x40, &second[5..7]).await;
+    ping(&mut resumed).await;
 }
 
 #[tokio::test]
@@ -411,31 +773,125 @@ async fn fresh_qos2_quota_returns_on_pubcomp_or_negative_pubrec() {
     assert_eq!(read(&mut subscriber, 0x34).await.last(), Some(&3));
 }
 
+// Fill the QoS 1 window on a/b and hold the PUBACKs until the caller releases it.
+async fn fill_publish_window(
+    publisher: &mut TcpStream,
+    subscriber: &mut TcpStream,
+    window: u8,
+) -> Vec<u8> {
+    let mut batch = Vec::new();
+    for id in 1..=window {
+        batch.extend([0x32, 8, 0, 3, b'a', b'/', b'b', 0, id, 0]);
+    }
+    publisher.write_all(&batch).await.unwrap();
+    let mut acks = Vec::new();
+    for id in 1..=window {
+        assert_eq!(read(publisher, 0x40).await, [0, id]);
+        let body = read(subscriber, 0x32).await;
+        acks.extend([0x40, 2, body[5], body[6]]);
+    }
+    acks
+}
+
+#[tokio::test]
+async fn replacing_a_caught_up_filter_keeps_unrelated_qos0_flowing() {
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    for version in [V4, V5] {
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+        subscribe_filter(&mut subscriber, version, "c/d", 0, None).await;
+        let acks = fill_publish_window(&mut publisher, &mut subscriber, window).await;
+
+        // No inbound control packet or PUBACK may be needed to wake c/d.
+        for qos in [1, 2] {
+            subscribe_filter(&mut subscriber, version, "a/b", qos, None).await;
+            publish(&mut publisher, b"c/d", qos).await;
+            let delivery = read(&mut subscriber, 0x30).await;
+            assert_eq!(&delivery[..5], b"\x00\x03c/d");
+            assert_eq!(delivery.last(), Some(&qos));
+        }
+        subscriber.write_all(&acks).await.unwrap();
+        disconnect(&mut subscriber).await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_replays_follow_unread_publications_at_each_subscribe() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+
+        let acks = fill_publish_window(&mut publisher, &mut subscriber, window).await;
+
+        // The second snapshot is at the log tail. It must drain without
+        // another publication to wake the subscription.
+        for value in [2, 4] {
+            publish(&mut publisher, b"a/b", value - 1).await;
+            send(&mut publisher, 0x33, &[0, 3, b'a', b'/', b'b', 0, 8, value]).await;
+            assert_eq!(read(&mut publisher, 0x40).await, [0, 8]);
+            subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+        }
+        if matches!(version, V5) {
+            disconnect(&mut subscriber).await;
+            subscriber = limited(listeners.v5, 1, true).await;
+            let replay = read(&mut subscriber, 0x3a).await;
+            assert_eq!(&replay[5..7], &acks[2..]);
+        }
+        subscriber.write_all(&acks).await.unwrap();
+        for value in [2, 4] {
+            for (header, expected) in [(0x32, value - 1), (0x32, value), (0x33, value)] {
+                let body = read(&mut subscriber, header).await;
+                assert_eq!(body.last(), Some(&expected));
+                send(&mut subscriber, 0x40, &body[5..7]).await;
+            }
+        }
+        ping(&mut subscriber).await;
+    }
+}
+
 #[tokio::test]
 async fn receive_maximum_defers_excess_retained_matches() {
     let listeners = start().await;
     let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
     for topic in *b"bc" {
-        send(
-            &mut publisher,
-            0x33,
-            &[0, 3, b'a', b'/', topic, 0, 1, topic],
-        )
-        .await;
-        assert_eq!(read(&mut publisher, 0x40).await, [0, 1]);
+        retain(&mut publisher, topic).await;
     }
     let mut subscriber = limited(listeners.v5, 1, false).await;
     subscribe_filter(&mut subscriber, V5, "a/+", 1, None).await;
     let first = read(&mut subscriber, 0x33).await;
     ping(&mut subscriber).await;
+
+    // Replacing the subscription queues a second snapshot while the
+    // original still has one unsent match and the send window is full.
+    subscribe_filter(&mut subscriber, V5, "a/+", 1, None).await;
+    ping(&mut subscriber).await;
     send(&mut subscriber, 0x40, &first[5..7]).await;
     let second = read(&mut subscriber, 0x33).await;
     assert_ne!(first.last(), second.last());
+    send(&mut subscriber, 0x40, &second[5..7]).await;
+
+    let mut replayed = Vec::new();
+    for _ in 0..2 {
+        let replay = read(&mut subscriber, 0x33).await;
+        replayed.push(*replay.last().unwrap());
+        send(&mut subscriber, 0x40, &replay[5..7]).await;
+    }
+    replayed.sort_unstable();
+    assert_eq!(replayed, b"bc");
+    ping(&mut subscriber).await;
 }
 
 #[tokio::test]
 async fn control_responses_continue_with_a_full_window_of_pubrels() {
-    use tokio::io::AsyncWriteExt;
     let listeners = start().await;
     let mut v4 = connect(listeners.v4, V4, b'a', true, false).await;
     let mut v5 = connect(listeners.v5, V5, b'b', true, false).await;

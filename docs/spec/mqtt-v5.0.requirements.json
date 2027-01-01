@@ -975,7 +975,10 @@
       "summary": "· If Retain Handling is set to 0 the Server MUST send the retained messages matching the Topic Filter of the subscription to the Client .",
       "source_anchor": "_Toc385349265",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::retain_handling_controls_initial_and_replacement_delivery",
+      "scope": "Retain Handling 0 replays retained matches on both initial and repeated non-shared subscriptions."
     },
     {
       "id": "MQTT-3.3.1-10",
@@ -985,7 +988,10 @@
       "summary": "· If Retain Handling is set to 1 then if the subscription did not already exist, the Server MUST send all retained message matching the Topic Filter of the subscription to the Client, and if the subscription did exist the Server MUST NOT send the retained messages.",
       "source_anchor": "_Toc385349265",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::retain_handling_controls_initial_and_replacement_delivery",
+      "scope": "Retain Handling 1 replays retained matches only on the initial subscription."
     },
     {
       "id": "MQTT-3.3.1-11",
@@ -995,7 +1001,10 @@
       "summary": "· If Retain Handling is set to 2, the Server MUST NOT send the retained messages .",
       "source_anchor": "_Toc385349265",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::retain_handling_controls_initial_and_replacement_delivery",
+      "scope": "Retain Handling 2 suppresses retained replay on both initial and repeated subscriptions."
     },
     {
       "id": "MQTT-3.3.1-12",
@@ -1131,7 +1140,10 @@
       "summary": "A Server MUST NOT send a PUBLISH packet with a Topic Alias greater than the Topic Alias Maximum value sent by the Client in the CONNECT packet . A Server MUST accept all Topic Alias values greater than 0 and less than or equal to the Topic Alias Maximum value that it returned...",
       "source_anchor": "_Topic_Alias",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/connection.rs::encode",
+      "test_coverage": "rumqttd/tests/sessions.rs::wildcard_replays_resolve_each_alias_to_its_concrete_topic",
+      "scope": "With Topic Alias Maximum 2, two concrete topics receive distinct aliases, a third uses its full name and a retransmission after reconnect carries the full name."
     },
     {
       "id": "MQTT-3.3.2-12",
@@ -1545,17 +1557,23 @@
       "summary": "If a Server receives a SUBSCRIBE packet containing a Topic Filter that is identical to a Non‑shared Subscription’s Topic Filter for the current Session, then it MUST replace that existing Subscription with a new Subscription .",
       "source_anchor": "_Toc384800440",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::replacing_a_subscription_changes_qos_and_clears_the_old_identifier",
+      "scope": "A wildcard subscription changes from QoS 0 to 1 and back. Omitting the identifier on replacement clears it for subsequent deliveries."
     },
     {
       "id": "MQTT-3.8.4-4",
       "section_number": "3.8.4",
       "section_title": "SUBSCRIBE Actions",
       "obligation": "MUST",
-      "summary": "If a Server receives a SUBSCRIBE packet containing a Topic Filter that is identical to a Non‑shared Subscription’s Topic Filter for the current Session, then it MUST replace that existing Subscription with a new Subscription .",
+      "summary": "When Retain Handling is 0, resend matching retained messages. Replacing a subscription must not lose application messages.",
       "source_anchor": "_Toc384800440",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::retain_handling_controls_initial_and_replacement_delivery",
+      "scope": "Retain Handling 0 replays retained matches on replacement. The sessions test replacement_preserves_inflight_and_unread_messages_across_resumption checks deliveries across a full send window and reconnect."
     },
     {
       "id": "MQTT-3.8.4-5",
@@ -1565,7 +1583,10 @@
       "summary": "If a Server receives a SUBSCRIBE packet that contains multiple Topic Filters it MUST handle that packet as if it had received a sequence of multiple SUBSCRIBE packets, except that it combines their responses into a single SUBACK response .",
       "source_anchor": "_Toc473620190",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::duplicate_filters_replay_at_the_qos_granted_to_each_entry",
+      "scope": "Duplicate filters in one SUBSCRIBE receive ordered grants. Retained delivery honors each entry’s QoS and replay rule."
     },
     {
       "id": "MQTT-3.8.4-6",
@@ -1628,7 +1649,10 @@
       "summary": "The Payload contains a list of Reason Codes. Each Reason Code corresponds to a Topic Filter in the SUBSCRIBE packet being acknowledged. The order of Reason Codes in the SUBACK packet MUST match the order of Topic Filters in the SUBSCRIBE packet .",
       "source_anchor": "_Toc471483680",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::handle_device_payload",
+      "test_coverage": "rumqttd/tests/sessions.rs::replay_limit_rejects_only_the_excess_filter_and_survives_resumption",
+      "scope": "A filter exceeding the session replay limit fails and the next filter succeeds in the same SUBACK."
     },
     {
       "id": "MQTT-3.9.3-2",
@@ -2248,7 +2272,10 @@
       "summary": "An Ordered Topic is a Topic where the Client can be certain that the Application Messages in that Topic from the same Client and at the same QoS are received are in the order they were published. When a Server processes a message that has been published to an Ordered Topic, it...",
       "source_anchor": "_Toc384800478",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::forward_device_data",
+      "test_coverage": "rumqttd/tests/sessions.rs::replacement_replays_follow_unread_publications_at_each_subscribe",
+      "scope": "One publisher sends QoS 1 messages on one topic while the send window is full. Two subscription replacements each replay the retained value after preceding live publications."
     },
     {
       "id": "MQTT-4.6.0-6",

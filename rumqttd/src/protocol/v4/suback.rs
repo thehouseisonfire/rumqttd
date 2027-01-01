@@ -61,7 +61,7 @@ fn code(reason: SubscribeReasonCode) -> u8 {
         SubscribeReasonCode::NotAuthorized => 135,
         SubscribeReasonCode::TopicFilterInvalid => 143,
         SubscribeReasonCode::PkidInUse => 145,
-        SubscribeReasonCode::QuotaExceeded => 151,
+        SubscribeReasonCode::QuotaExceeded => 0x80,
         SubscribeReasonCode::SharedSubscriptionsNotSupported => 158,
         SubscribeReasonCode::SubscriptionIdNotSupported => 161,
         SubscribeReasonCode::WildcardSubscriptionsNotSupported => 162,

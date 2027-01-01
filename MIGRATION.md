@@ -101,6 +101,24 @@ For a local link, supply the Will through `LinkBuilder::last_will` and
 `LinkTx::send` to end the link explicitly. Dropping one half of a local
 link does not end the registration.
 
+## Retained replay limit
+
+Each session can now queue up to **4,096 pending retained deliveries** across
+all filters. Each requested replay counts separately. A wildcard matching
+4,097 retained messages fails even on an idle session. If a replay would
+exceed the remaining capacity, the broker rejects that filter in full and
+leaves any existing subscription and earlier replays intact.
+
+Check each SUBACK result for `0x80` (MQTT 3.1.1) or `0x97` (MQTT 5, Quota
+Exceeded). For embedded links, a successful `LinkTx::subscribe` only queues
+the request. Read the SUBACK from `LinkRx` and check for
+`SubscribeReasonCode::QuotaExceeded`.
+
+Split broad wildcards into narrower, non-overlapping filters and let each
+replay drain before requesting the next. Filters in one SUBSCRIBE share the
+same budget. On MQTT 5, set Retain Handling to `2` to skip retained messages
+or `1` to request them only for new subscriptions.
+
 ## MQTT 5 sessions
 
 Set Session Expiry Interval on CONNECT to keep subscriptions after disconnect.

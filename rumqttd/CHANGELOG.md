@@ -46,6 +46,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   avoiding quadratic cleanup during mass disconnects.
 - Check the setup deadline before authentication and at each CONNACK write
   and flush, including rejections and partial writes.
+- Apply the new QoS and subscription identifier when a client replaces a
+  subscription. Preserve unread messages and outstanding QoS exchanges.
+- Keep the QoS granted for each pending retained replay. Retransmit inflight
+  publications with the replacement subscription identifier.
+- Send each replacement replay after unread publications already in the
+  filter log and before publications received after the replacement.
+- Keep unrelated QoS 0 traffic flowing when a client replaces a caught-up
+  subscription with a full send window.
+- Update parked subscriptions in place when no replay is due. Index large
+  queues on demand so repeated replacements preserve wake-up order without
+  scanning every subscriber each time.
+- Look up retained messages directly for exact topic filters so repeated
+  subscriptions avoid scanning unrelated retained topics.
+- Stop retained replay selection at the first excess match. Reclaim expired
+  retained messages in batches independently of subscription requests.
+- Bind outgoing MQTT 5 topic aliases to concrete topics, including wildcard
+  deliveries. Restore the full topic name on reconnect.
+- [Limit queued retained deliveries](../MIGRATION.md#retained-replay-limit)
+  to 4,096 per session. Reject filters that
+  would exceed the limit with SUBACK `0x97` on MQTT 5 or `0x80` on MQTT 3.1.1
+  while preserving existing subscriptions and accepted replays.
+- Replay retained messages on MQTT 3.1.1 resubscription and honor MQTT 5
+  Retain Handling on initial and repeated subscriptions. Shared subscriptions
+  skip retained replay.
 - Cap live and retained deliveries at the lower of published and granted QoS.
 - Decode MQTT 5 CONNACK packets through the public protocol codec.
 - Honor MQTT 5 Receive Maximum for fresh, retained and retransmitted publications on each connection.

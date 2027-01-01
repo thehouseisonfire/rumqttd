@@ -97,6 +97,12 @@ where
         })
     }
 
+    /// The first readable cursor after applying segment retention.
+    #[inline]
+    pub fn first_offset(&self) -> Offset {
+        (self.head, self.segments.front().unwrap().absolute_offset)
+    }
+
     #[inline]
     pub fn next_offset(&self) -> (u64, u64) {
         // `unwrap` fine as we are guaranteed that active segment always exist and is at the end
@@ -177,12 +183,12 @@ where
         }
 
         if cursor.0 < self.head {
-            let head_absolute_offset = self.segments.front().unwrap().absolute_offset;
+            let head = self.first_offset();
             warn!(
                 "given index {} less than head {}, jumping to head",
-                cursor.0, head_absolute_offset
+                cursor.0, head.1
             );
-            cursor = (self.head, head_absolute_offset);
+            cursor = head;
             start = cursor;
         }
 
@@ -287,11 +293,13 @@ mod tests {
     fn empty_records_rotate_and_expire() {
         fn check<T: Storage + Clone>(empty: T) {
             let mut log = CommitLog::new(1024, 1).unwrap();
+            assert_eq!(log.first_offset(), (0, 0));
             for _ in 0..1024 {
                 log.append(empty.clone());
             }
             assert_eq!(log.size(), 1024);
             assert_eq!(log.append(empty), (1, 1025));
+            assert_eq!(log.first_offset(), (1, 1024));
             assert_eq!(log.size(), 1);
             let mut records = Vec::new();
             log.readv((0, 0), u64::MAX, &mut records).unwrap();

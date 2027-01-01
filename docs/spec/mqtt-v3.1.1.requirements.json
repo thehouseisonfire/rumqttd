@@ -900,7 +900,10 @@
       "summary": "If a Server receives a SUBSCRIBE Packet containing a Topic Filter that is identical to an existing Subscription’s Topic Filter then it MUST completely replace that existing Subscription with a new Subscription. The Topic Filter in the new Subscription will be identical to that...",
       "source_anchor": "_Toc384800440",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::replacing_a_subscription_changes_qos_and_clears_the_old_identifier",
+      "scope": "A wildcard subscription changes from QoS 0 to 1 and back. Retained replay is checked by retain_handling_controls_initial_and_replacement_delivery."
     },
     {
       "id": "MQTT-3.8.4-4",
@@ -910,7 +913,10 @@
       "summary": "If a Server receives a SUBSCRIBE packet that contains multiple Topic Filters it MUST handle that packet as if it had received a sequence of multiple SUBSCRIBE packets, except that it combines their responses into a single SUBACK response .",
       "source_anchor": "_Toc384800440",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::prepare_filter",
+      "test_coverage": "rumqttd/tests/sessions.rs::duplicate_filters_replay_at_the_qos_granted_to_each_entry",
+      "scope": "Duplicate filters in one SUBSCRIBE receive ordered grants. Retained delivery honors each entry’s QoS and replay rule."
     },
     {
       "id": "MQTT-3.8.4-5",
@@ -943,7 +949,10 @@
       "summary": "The payload contains a list of return codes. Each return code corresponds to a Topic Filter in the SUBSCRIBE Packet being acknowledged. The order of return codes in the SUBACK Packet MUST match the order of Topic Filters in the SUBSCRIBE Packet .",
       "source_anchor": "_Toc384800444",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::handle_device_payload",
+      "test_coverage": "rumqttd/tests/sessions.rs::replay_limit_rejects_only_the_excess_filter_and_survives_resumption",
+      "scope": "A filter exceeding the session replay limit fails and the next filter succeeds in the same SUBACK."
     },
     {
       "id": "MQTT-3.9.3-2",
@@ -1261,7 +1270,10 @@
       "summary": "When a Server processes a message that has been published to an Ordered Topic, it MUST follow the rules listed above when delivering messages to each of its subscribers. In addition it MUST send PUBLISH packets to consumers (for the same Topic and QoS) in the order that they w...",
       "source_anchor": "_Toc370160808",
       "occurrences": 3,
-      "compliance_status": "unreviewed"
+      "compliance_status": "tested",
+      "evidence": "rumqttd/src/router/routing.rs::forward_device_data",
+      "test_coverage": "rumqttd/tests/sessions.rs::replacement_replays_follow_unread_publications_at_each_subscribe",
+      "scope": "One publisher sends QoS 1 messages on one topic while the send window is full. Two subscription replacements each replay the retained value after preceding live publications."
     },
     {
       "id": "MQTT-4.7.1-1",

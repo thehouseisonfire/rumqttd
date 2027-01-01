@@ -304,7 +304,7 @@ fn subscribe_packet(filter: String) -> Packet {
         qos: QoS::AtMostOnce,
         nolocal: false,
         preserve_retain: false,
-        retain_forward_rule: RetainForwardRule::Never,
+        retain_forward_rule: RetainForwardRule::OnNewSubscribe,
     }];
 
     let subscribe = Subscribe { pkid: 0, filters };

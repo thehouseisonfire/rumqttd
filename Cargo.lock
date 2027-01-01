@@ -1890,6 +1890,7 @@ dependencies = [
  "clap",
  "config",
  "flume 0.11.1",
+ "hashlink",
  "metrics",
  "metrics-exporter-prometheus",
  "mqttbytes-core-next",

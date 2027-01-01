@@ -37,7 +37,63 @@ reused connection ID cannot affect the new owner.
 
 ## `DataRequest`
 
-`DataRequest` represent a connection's request to fetch the data off from a topic it has subscribed to. The connection hasn't actually sent any request except the subscribe packet at start, but these are instead used to continuously read data off the logs to ensure that connection is up-to-date.
+Each subscription has one `DataRequest` with its full filter, subscription
+identifier, granted QoS, log cursor and pending retained messages. Ordinary
+and shared subscriptions can read the same log while keeping separate requests.
+
+When a subscription is caught up, its request waits on the log in parking
+order. Replacing it without a retained replay updates the parked request in
+place. If a replay is due, the router returns the request to the scheduler.
+Replacement also handles requests already scheduled or woken by a PUBLISH
+earlier in the same packet batch.
+
+The log normally keeps a FIFO queue and wakes it in bulk on the next append.
+With at least 32 parked requests, the first lookup or removal builds an
+insertion-ordered map keyed by connection ID and full subscription filter.
+That initial pass is linear in queue length. Subsequent lookups and removals
+take constant time on average. Waking the log releases the index.
+
+The cursor stays in place. Pending retransmissions keep their packet identifiers,
+QoS and expiry, and use the new subscription identifier or omit it if the
+replacement has none. The request and its inflight deliveries share the same
+filter allocation. This distinguishes subscriptions even when two filters
+have the same identifier or a client unsubscribes and later uses the same path.
+
+MQTT 3.1.1 replays matching retained messages on each subscription. MQTT 5
+uses the Retain Handling option on the new SUBSCRIBE. The local `subscribe()`
+helper requests retained messages only on the first subscription to a filter.
+Shared subscriptions skip retained replay. Each retained match keeps the
+lower of its published QoS and the QoS granted when the replay was requested.
+Only QoS 1 and 2 deliveries consume send quota.
+
+Each snapshot records the log's next absolute offset at SUBSCRIBE time.
+The router reads up to that offset, sends the snapshot, then continues with
+later publications. If rotation has removed earlier records, the router
+starts at the first available offset and sends any snapshots already due.
+These offsets stay with the subscription across session resumption.
+
+A session can queue up to **4,096 pending retained deliveries** across all
+filters, including after a reconnect. Each matching message counts once per
+requested replay. If the next filter would exceed the limit, the router
+rejects that filter before changing its subscription. SUBACK reports
+`0x97` for MQTT 5 or `0x80` for MQTT 3.1.1. Other filters in the same packet
+are processed in order. The router releases capacity as entries leave the
+queue for delivery, expire during processing or are removed by UNSUBSCRIBE.
+
+Exact filters look up a single topic in the retained map. Wildcard filters
+scan the map lazily. Both paths skip expired messages and stop at the first
+live match over the remaining limit. The router tracks one deadline per
+expiring retained topic and removes up to 128 expired entries per router
+iteration. Replacing or clearing a retained value cancels its previous deadline.
+
+When the send window is full, a filter with no unread records or pending
+replays waits for its next append. Replacing that filter leaves unrelated
+QoS 0 subscriptions free to receive messages.
+
+Outgoing topic aliases belong to one network connection. Each alias maps to
+a concrete topic name, including for wildcard and shared subscriptions.
+Once the client's alias table is full, new topics travel with their full
+names. The broker saves full names for retransmission on a new connection.
 
 ## `Tracker` (`Router::trackers`)
 

@@ -3,14 +3,14 @@ use slab::Slab;
 use tracing::{debug, info};
 
 use crate::protocol::{
-    PingResp, PubAck, PubComp, PubRec, PubRel, Publish, PublishProperties, SubAck, UnsubAck,
-    matches,
+    PingResp, PubAck, PubComp, PubRec, PubRel, Publish, PublishProperties, QoS, SubAck, UnsubAck,
+    has_wildcards, matches,
 };
 use crate::router::{DataRequest, FilterIdx, SubscriptionMeter, Waiters};
 use crate::{ConnectionId, Filter, Offset, RouterConfig, Topic};
 
 use rumqttd_store::{CommitLog, Position, Storage};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +54,31 @@ pub struct PublishData {
     pub(super) expiry: MessageExpiry,
 }
 
+/// A later SUBSCRIBE can change the live QoS before this replay is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RetainedDelivery {
+    pub data: Arc<PublishData>,
+    pub qos: QoS,
+    /// Absolute next offset of the filter log when SUBSCRIBE was processed.
+    pub replay_at: u64,
+}
+
+impl RetainedDelivery {
+    fn new(data: Arc<PublishData>, granted: QoS, replay_at: u64) -> Self {
+        let published = data.publish.qos;
+        let qos = if published < granted {
+            published
+        } else {
+            granted
+        };
+        Self {
+            data,
+            qos,
+            replay_at,
+        }
+    }
+}
+
 impl From<PubWithProp> for PublishData {
     fn from((publish, properties): PubWithProp) -> Self {
         Self {
@@ -79,6 +104,8 @@ pub struct DataLog {
     /// Map of subscription filter name to filter index
     filter_indexes: HashMap<Filter, FilterIdx>,
     retained_publishes: HashMap<Topic, Arc<PublishData>>,
+    /// One entry per expiring retained topic, even after repeated replacements.
+    retained_deadlines: BTreeSet<(Instant, Topic)>,
     /// List of filters associated with a topic
     publish_filters: HashMap<Topic, Vec<FilterIdx>>,
 }
@@ -114,6 +141,7 @@ impl DataLog {
             publish_filters,
             filter_indexes,
             retained_publishes,
+            retained_deadlines: BTreeSet::new(),
         })
     }
 
@@ -122,19 +150,49 @@ impl DataLog {
         Some(&mut data.meter)
     }
 
-    pub fn waiters(&self, filter: &Filter) -> Option<&Waiters<DataRequest>> {
+    pub fn waiters(&self, filter: &str) -> Option<&Waiters> {
         self.native
             .get(*self.filter_indexes.get(filter)?)
             .map(|data| &data.waiters)
     }
 
-    pub fn remove_waiter(&mut self, id: ConnectionId, topic_filter: &str, filter: &str) {
-        // Shared and ordinary subscriptions can park on the same log.
-        if let Some(&index) = self.filter_indexes.get(topic_filter) {
-            self.native[index]
-                .waiters
-                .get_mut()
-                .retain(|(owner, request)| *owner != id || request.filter != filter);
+    pub fn waiters_mut(&mut self, filter: &str) -> Option<&mut Waiters> {
+        let index = *self.filter_indexes.get(filter)?;
+        Some(&mut self.native[index].waiters)
+    }
+
+    fn update_retained(&mut self, topic: &str, data: Option<&PublishData>) {
+        let previous = match data {
+            Some(data) => self
+                .retained_publishes
+                .insert(topic.to_owned(), Arc::new(data.clone())),
+            None => self.retained_publishes.remove(topic),
+        };
+        if let Some(deadline) = previous.and_then(|old| old.expiry.0) {
+            self.retained_deadlines
+                .remove(&(deadline, topic.to_owned()));
+        }
+        if let Some(deadline) = data.and_then(|new| new.expiry.0) {
+            self.retained_deadlines.insert((deadline, topic.to_owned()));
+        }
+    }
+
+    pub fn next_retained_deadline(&self) -> Option<Instant> {
+        self.retained_deadlines
+            .first()
+            .map(|&(deadline, _)| deadline)
+    }
+
+    pub fn expire_retained(&mut self, now: Instant, budget: usize) {
+        for _ in 0..budget {
+            if self
+                .next_retained_deadline()
+                .is_none_or(|deadline| deadline > now)
+            {
+                break;
+            }
+            let (_, topic) = self.retained_deadlines.pop_first().unwrap();
+            self.retained_publishes.remove(&topic);
         }
     }
 
@@ -147,12 +205,8 @@ impl DataLog {
         let topic = std::str::from_utf8(&data.publish.topic)?;
         let expired = data.expiry.expired(Instant::now());
         if data.publish.retain {
-            if expired || data.publish.payload.is_empty() {
-                self.retained_publishes.remove(topic);
-            } else {
-                self.retained_publishes
-                    .insert(topic.to_owned(), Arc::new(data.clone()));
-            }
+            let keep = !expired && !data.publish.payload.is_empty();
+            self.update_retained(topic, keep.then_some(&data));
             data.publish.retain = false;
         }
 
@@ -226,6 +280,14 @@ impl DataLog {
         (filter_idx, data.log.next_offset())
     }
 
+    pub fn first_native_offset(&self, filter_idx: FilterIdx) -> Offset {
+        self.native[filter_idx].log.first_offset()
+    }
+
+    pub fn is_caught_up(&self, filter_idx: FilterIdx, cursor: Offset) -> bool {
+        cursor.1 == self.native[filter_idx].log.next_offset().1
+    }
+
     pub fn native_readv(
         &self,
         filter_idx: FilterIdx,
@@ -250,48 +312,70 @@ impl DataLog {
             .map(|p| (p.publish, p.properties))
     }
 
-    /// This method is called when the subscriber has caught up with the commit log. In which case,
-    /// instead of actively checking for commits in each `Router::run_inner` iteration, we instead
-    /// wait and only try reading again when new messages have been added to the commit log. This
-    /// methods converts a `DataRequest` (which actively reads the commit log in `Router::consume`)
-    /// to a `Waiter` (which only reads when notified).
+    /// Wait for the next append once the subscription has caught up.
     pub fn park(&mut self, id: ConnectionId, request: DataRequest) {
-        // calling unwrap on index here is fine, because only place this function is called is in
-        // `Router::consume` method, when the status after reading from commit log of the same
-        // filter as `request` is "done", that is, the subscriber has caught up. In other words,
-        // there has been atleast 1 call to `native_readv` for the same filter, which means if
-        // `native_readv` hasn't paniced, so this won't panic either.
-        let data = self.native.get_mut(request.filter_idx).unwrap();
-        data.waiters.register(id, request);
+        self.native[request.filter_idx]
+            .waiters
+            .register(id, request);
     }
 
-    /// Cleanup a connection from all the waiters
-    pub fn clean(&mut self, id: ConnectionId) -> Vec<DataRequest> {
-        let mut inflight = Vec::new();
-        for (_, data) in self.native.iter_mut() {
-            inflight.append(&mut data.waiters.remove(id));
+    /// Capture the replay and its position together. A rejected filter must
+    /// neither create a log nor leave a partial snapshot in the session.
+    pub fn retained_snapshot(
+        &self,
+        filter: &str,
+        granted: QoS,
+        available: usize,
+        now: Instant,
+    ) -> Option<VecDeque<RetainedDelivery>> {
+        let replay_at = self
+            .filter_indexes
+            .get(filter)
+            .map_or(0, |&idx| self.native[idx].log.next_offset().1);
+        let mut snapshot = VecDeque::new();
+        for data in self.read_retained_messages(filter, now) {
+            if snapshot.len() == available {
+                return None;
+            }
+            snapshot.push_back(RetainedDelivery::new(Arc::clone(data), granted, replay_at));
         }
-
-        inflight
+        Some(snapshot)
     }
 
-    /// Snapshot matches at subscription time. A slow connection can drain
-    /// these across several send windows without copying every payload.
-    pub fn read_retained_messages(&mut self, filter: &str, now: Instant) -> Vec<Arc<PublishData>> {
-        self.retained_publishes
-            .retain(|_, data| !data.expiry.expired(now));
-        self.retained_publishes
-            .iter()
-            .filter(|(topic, _)| matches(topic, filter))
-            .map(|(_, data)| Arc::clone(data))
-            .collect()
+    fn retained_candidates(
+        &self,
+        filter: &str,
+    ) -> impl Iterator<Item = (&Topic, &Arc<PublishData>)> {
+        // Only wildcard filters need a scan. Keep both paths on the same
+        // expiry and topic matching rules, including reserved topics.
+        let (exact, scan) = if has_wildcards(filter) {
+            (None, self.retained_publishes.iter())
+        } else {
+            (
+                self.retained_publishes.get_key_value(filter),
+                Default::default(),
+            )
+        };
+        exact.into_iter().chain(scan)
+    }
+
+    fn read_retained_messages(
+        &self,
+        filter: &str,
+        now: Instant,
+    ) -> impl Iterator<Item = &Arc<PublishData>> {
+        // Cleanup runs in bounded batches. Ignore expired entries immediately
+        // and let the caller stop at the first match over its replay limit.
+        self.retained_candidates(filter)
+            .filter(move |(topic, data)| !data.expiry.expired(now) && matches(topic, filter))
+            .map(|(_, data)| data)
     }
 }
 
 pub struct Data<T> {
     filter: Filter,
     pub log: CommitLog<T>,
-    pub waiters: Waiters<DataRequest>,
+    pub waiters: Waiters,
     meter: SubscriptionMeter,
 }
 
@@ -317,7 +401,7 @@ where
         let log = CommitLog::new(max_segment_size, max_mem_segments)
             .expect("DataLog validates all segment limits at construction");
 
-        let waiters = Waiters::with_capacity(10);
+        let waiters = Waiters::default();
         let metrics = SubscriptionMeter::default();
         Data {
             filter: filter.to_owned(),
@@ -336,9 +420,7 @@ where
     ) -> (Offset, &Filter) {
         let size = item.size();
         let offset = self.log.append(item);
-        if let Some(mut parked) = self.waiters.take() {
-            notifications.append(&mut parked);
-        }
+        self.waiters.wake(notifications);
 
         self.meter.count += 1;
         self.meter.total_size += size;
@@ -418,19 +500,118 @@ impl AckLog {
 
 #[cfg(test)]
 mod test {
-    use super::{DataLog, MessageExpiry, Publish, PublishData, PublishProperties};
+    use super::{DataLog, MessageExpiry, Publish, PublishData, PublishProperties, QoS};
     use crate::RouterConfig;
     use crate::router::shared_subs::Strategy;
     use std::time::{Duration, Instant};
 
-    #[test]
-    fn retained_reads_reduce_only_the_outgoing_interval() {
-        let mut log = DataLog::new(RouterConfig {
+    fn retained_log() -> DataLog {
+        DataLog::new(RouterConfig {
             max_segment_size: 1024,
             max_segment_count: 1,
             ..Default::default()
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    fn retain(
+        log: &mut DataLog,
+        topic: &'static str,
+        payload: &'static str,
+        deadline: Option<Instant>,
+    ) {
+        let data = PublishData {
+            publish: Publish::new(topic, payload, true),
+            properties: None,
+            expiry: MessageExpiry(deadline),
+        };
+        log.append_publication(data, &mut Default::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn exact_replays_consider_only_the_named_topic() {
+        let mut log = retained_log();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        retain(&mut log, "topic/a", "saved", None);
+        retain(&mut log, "topic/a/b", "nested", None);
+        retain(&mut log, "topic/b", "old", Some(deadline));
+        retain(&mut log, "$SYS/status", "reserved", None);
+
+        // Count candidates before matching so a full scan fails deterministically.
+        assert_eq!(log.retained_candidates("topic/a").count(), 1);
+        assert_eq!(log.retained_candidates("topic/missing").count(), 0);
+        let snapshot = |filter: &str, available| {
+            log.retained_snapshot(filter, QoS::AtLeastOnce, available, deadline)
+        };
+        assert!(snapshot("topic/a", 0).is_none());
+        for filter in ["topic/missing", "topic/b", "$SYS/status"] {
+            assert!(snapshot(filter, 0).unwrap().is_empty());
+        }
+        for filter in ["topic/a", "topic/+"] {
+            let replay = snapshot(filter, 1).unwrap();
+            assert_eq!(replay.len(), 1);
+            assert_eq!(replay[0].data.publish.payload, "saved");
+        }
+        assert_eq!(snapshot("topic/#", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn snapshots_skip_expired_matches_without_sweeping_the_store() {
+        let mut log = retained_log();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for topic in ["topic/a", "topic/b", "topic/c"] {
+            retain(&mut log, topic, "old", Some(deadline));
+        }
+        retain(&mut log, "topic/d", "live", None);
+
+        assert!(
+            log.retained_snapshot("topic/+", QoS::AtLeastOnce, 0, deadline)
+                .is_none()
+        );
+        let snapshot = log
+            .retained_snapshot("topic/+", QoS::AtLeastOnce, 1, deadline)
+            .unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].data.publish.payload, "live");
+        assert_eq!(log.retained_publishes.len(), 4);
+
+        log.expire_retained(deadline, 2);
+        assert_eq!(log.retained_publishes.len(), 2);
+        assert_eq!(log.next_retained_deadline(), Some(deadline));
+        log.expire_retained(deadline, 2);
+        assert_eq!(log.retained_publishes.len(), 1);
+        assert_eq!(log.next_retained_deadline(), None);
+    }
+
+    #[test]
+    fn retained_overwrites_and_deletions_cancel_old_deadlines() {
+        let mut log = retained_log();
+        let first = Instant::now() + Duration::from_secs(60);
+        let later = first + Duration::from_secs(60);
+        for topic in ["topic/a", "topic/b", "topic/c", "topic/d"] {
+            retain(&mut log, topic, "old", Some(first));
+        }
+        retain(&mut log, "topic/a", "new", Some(later));
+        retain(&mut log, "topic/b", "permanent", None);
+        retain(&mut log, "topic/c", "", Some(later));
+        retain(&mut log, "topic/d", "expired", Some(Instant::now()));
+        assert_eq!(log.next_retained_deadline(), Some(later));
+        log.expire_retained(first, 4);
+        assert_eq!(log.retained_publishes.len(), 2);
+        assert_eq!(log.retained_publishes["topic/a"].publish.payload, "new");
+        log.expire_retained(later, 4);
+        assert_eq!(log.next_retained_deadline(), None);
+        assert_eq!(log.retained_publishes.len(), 1);
+        assert_eq!(
+            log.retained_publishes["topic/b"].publish.payload,
+            "permanent"
+        );
+    }
+
+    #[test]
+    fn retained_reads_reduce_only_the_outgoing_interval() {
+        let mut log = retained_log();
         let start = Instant::now();
         let properties = Some(PublishProperties {
             message_expiry_interval: Some(10),
@@ -445,7 +626,7 @@ mod test {
             .unwrap();
         for (millis, expected) in [(2000, 8), (2500, 8), (5000, 5), (9900, 1)] {
             let now = start + Duration::from_millis(millis);
-            let retained = log.read_retained_messages("topic/+", now).pop().unwrap();
+            let retained = log.read_retained_messages("topic/+", now).next().unwrap();
             let mut copy = retained.properties.clone();
             retained.expiry.apply(&mut copy, now);
             assert_eq!(copy.unwrap().message_expiry_interval, Some(expected));
@@ -460,7 +641,8 @@ mod test {
         }
         assert!(
             log.read_retained_messages("topic/+", start + Duration::from_secs(10))
-                .is_empty()
+                .next()
+                .is_none()
         );
     }
 

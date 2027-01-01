@@ -5,7 +5,7 @@ use slab::Slab;
 use tracing::trace;
 
 use super::DataRequest;
-use crate::{ConnectionId, Filter};
+use crate::ConnectionId;
 
 #[derive(Default)]
 pub struct Scheduler {
@@ -46,9 +46,12 @@ impl Scheduler {
         tracker.register_data_request(request);
     }
 
-    pub fn untrack(&mut self, id: ConnectionId, filter: &Filter) {
-        let tracker = self.trackers.get_mut(id).unwrap();
-        tracker.unregister_data_request(filter.clone());
+    pub fn untrack(&mut self, id: ConnectionId, filter: &str) -> Option<DataRequest> {
+        let requests = &mut self.trackers[id].data_requests;
+        let index = requests
+            .iter()
+            .position(|request| request.filter.as_ref() == filter)?;
+        requests.remove(index)
     }
 
     pub fn trackv(&mut self, id: ConnectionId, requests: VecDeque<DataRequest>) {
@@ -191,11 +194,6 @@ impl Tracker {
 
     pub fn register_data_request(&mut self, request: DataRequest) {
         self.data_requests.push_back(request);
-    }
-
-    pub fn unregister_data_request(&mut self, filter: Filter) {
-        self.data_requests
-            .retain(|data_req| data_req.filter != filter);
     }
 }
 

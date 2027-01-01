@@ -9,7 +9,9 @@ use crate::{
     router::MAX_CHANNEL_CAPACITY,
 };
 
-use super::{Ack, Forward, IncomingMeter, OutgoingMeter, logs::MessageExpiry};
+use super::{
+    Ack, Forward, IncomingMeter, OutgoingMeter, connection::BrokerAliases, logs::MessageExpiry,
+};
 use std::time::Instant;
 
 const MAX_INFLIGHT: usize = 100;
@@ -50,11 +52,18 @@ impl Incoming {
 
 pub type OutgoingBuffer = Arc<Mutex<VecDeque<Notification>>>;
 
+#[derive(Debug)]
+struct PendingPublish {
+    forward: Forward,
+    expiry: MessageExpiry,
+    subscription: Arc<str>,
+}
+
 /// Outgoing QoS exchanges belong to the session. Keep the assigned messages
 /// independent of log retention, group cursors and connection-local aliases.
 #[derive(Debug, Default)]
 pub(super) struct Inflight {
-    publishes: VecDeque<(Forward, MessageExpiry)>,
+    publishes: VecDeque<PendingPublish>,
     pubrels: VecDeque<u16>,
     last_pkid: u16,
 }
@@ -73,7 +82,7 @@ impl Inflight {
                 && !self
                     .publishes
                     .iter()
-                    .any(|(f, _)| f.publish.pkid == self.last_pkid)
+                    .any(|p| p.forward.publish.pkid == self.last_pkid)
             {
                 return self.last_pkid;
             }
@@ -158,13 +167,9 @@ impl Outgoing {
         }
         let mut buffer = self.data_buffer.lock();
         let now = Instant::now();
-        for (mut forward, expiry) in self
-            .inflight
-            .publishes
-            .range(self.sent..self.sent + count)
-            .cloned()
-        {
-            expiry.apply(&mut forward.properties, now);
+        for pending in self.inflight.publishes.range(self.sent..self.sent + count) {
+            let mut forward = pending.forward.clone();
+            pending.expiry.apply(&mut forward.properties, now);
             forward.publish.dup = true;
             buffer.push_back(Notification::Forward(forward));
         }
@@ -173,11 +178,32 @@ impl Outgoing {
         self.handle.try_send(()).ok();
     }
 
+    /// Use the replacement identifier on every subsequent retransmission.
+    /// Equal identifiers can belong to unrelated filters. Even the same path
+    /// after UNSUBSCRIBE is a different subscription.
+    pub(super) fn replace_identifier(&mut self, subscription: &Arc<str>, id: Option<usize>) {
+        for pending in &mut self.inflight.publishes {
+            if !Arc::ptr_eq(&pending.subscription, subscription) {
+                continue;
+            }
+            let props = &mut pending.forward.properties;
+            if let Some(props) = props {
+                props.subscription_identifiers.clear();
+            }
+            if let Some(id) = id {
+                props
+                    .get_or_insert_default()
+                    .subscription_identifiers
+                    .push(id);
+            }
+        }
+    }
+
     pub(super) fn push_forwards(
         &mut self,
         publishes: impl Iterator<Item = (Forward, MessageExpiry)>,
-        topic_alias: Option<u16>,
-        omit_topic: bool,
+        subscription: &Arc<str>,
+        mut aliases: Option<&mut BrokerAliases>,
     ) -> (usize, usize) {
         let mut buffer = self.data_buffer.lock();
         for (mut forward, expiry) in publishes {
@@ -186,13 +212,18 @@ impl Outgoing {
                 self.quota -= 1;
                 self.sent += 1;
                 forward.publish.pkid = self.inflight.next_id();
-                self.inflight.publishes.push_back((forward.clone(), expiry));
+                self.inflight.publishes.push_back(PendingPublish {
+                    forward: forward.clone(),
+                    expiry,
+                    subscription: subscription.clone(),
+                });
             }
-            if let Some(alias) = topic_alias {
+            // Only the wire copy can depend on this connection's alias table.
+            if let Some(alias) = aliases
+                .as_deref_mut()
+                .and_then(|table| table.encode(&mut forward.publish.topic))
+            {
                 forward.properties.get_or_insert_default().topic_alias = Some(alias);
-                if omit_topic {
-                    forward.publish.topic.clear();
-                }
             }
             self.meter.publish_count += 1;
             self.meter.total_size += forward.publish.topic.len() + forward.publish.payload.len();
@@ -205,7 +236,7 @@ impl Outgoing {
         let pending = &mut self.inflight.publishes;
         let index = pending
             .range(..self.sent)
-            .position(|(p, _)| p.publish.pkid == pkid && p.publish.qos == qos)?;
+            .position(|p| p.forward.publish.pkid == pkid && p.forward.publish.qos == qos)?;
         pending.remove(index)?;
         self.sent -= 1;
         Some(())

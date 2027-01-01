@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -191,8 +194,10 @@ fn packetid(ack: &Ack) -> u16 {
 /// makes constant extraction size harder
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataRequest {
-    /// Commitlog this request is pulling data from
-    pub filter: Filter,
+    /// Clones identify the same subscription across replacement and resumption.
+    pub filter: Arc<str>,
+    #[serde(skip)]
+    subscription_id: Option<usize>,
     pub filter_idx: FilterIdx,
     /// Qos of the outgoing data
     pub qos: u8,
@@ -203,7 +208,7 @@ pub struct DataRequest {
     /// Maximum count of payload buffer per replica
     max_count: usize,
     #[serde(skip)]
-    pub(super) retained: Vec<std::sync::Arc<logs::PublishData>>,
+    retained: VecDeque<logs::RetainedDelivery>,
 }
 
 #[derive(Debug, Clone)]
