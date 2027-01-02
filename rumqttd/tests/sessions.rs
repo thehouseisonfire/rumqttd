@@ -118,12 +118,14 @@ async fn reverse_replacements_keep_parked_ordinary_and_shared_filters_independen
         };
         let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
         let mut clients = Vec::new();
-        // All 36 requests park on the same log. The shared paths must
-        // remain distinct from each connection's ordinary subscription.
+        // Each group parks only its selected member on the log. Use distinct
+        // groups to keep 36 requests on that log and exercise its index.
         for id in b'A'..=b'L' {
             let mut client = persistent(addr, version, id, 60).await;
-            for path in ["a/+", "$share/g/a/+", "$share/h/a/+"] {
-                subscribe_filter(&mut client, version, path, 0, None).await;
+            subscribe_filter(&mut client, version, "a/+", 0, None).await;
+            for group in ["g", "h"] {
+                let path = format!("$share/{group}{id}/a/+");
+                subscribe_filter(&mut client, version, &path, 0, None).await;
             }
             clients.push((id, client));
         }
@@ -140,9 +142,10 @@ async fn reverse_replacements_keep_parked_ordinary_and_shared_filters_independen
         disconnect(client).await;
         let mut other = connect(addr, version, b'o', true, false).await;
         *client = connect(addr, version, *id, false, true).await;
-        for (_, client) in &mut clients {
-            unsubscribe(client, version, "$share/g/a/+").await;
-            unsubscribe(client, version, "$share/h/a/+").await;
+        for (id, client) in &mut clients {
+            for group in ["g", "h"] {
+                unsubscribe(client, version, &format!("$share/{group}{id}/a/+")).await;
+            }
         }
         publish(&mut publisher, b"a/b", b'x').await;
         for (id, mut client) in clients {
@@ -844,6 +847,97 @@ async fn fill_publish_window(
 }
 
 #[tokio::test]
+async fn waiting_shared_member_keeps_replacement_across_resume_and_can_unsubscribe() {
+    const GROUP: &str = "$share/g/a/+";
+    let listeners = start().await;
+    let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+    for (version, addr) in [(V4, listeners.v4), (V5, listeners.v5)] {
+        let mut first = connect(addr, version, b'f', true, false).await;
+        let mut second = persistent(addr, version, b's', 60).await;
+        subscribe_filter(&mut first, version, GROUP, 0, None).await;
+        subscribe_filter(&mut second, version, GROUP, 0, None).await;
+        subscribe_filter(&mut second, version, GROUP, 1, Some(42)).await;
+        disconnect(&mut second).await;
+        let mut other = connect(addr, version, b'o', true, false).await;
+        let mut resumed = connect(addr, version, b's', false, true).await;
+
+        publish(&mut publisher, b"a/b", 1).await;
+        assert_eq!(read(&mut first, 0x30).await.last(), Some(&1));
+        publish(&mut publisher, b"a/b", 2).await;
+        let delivery = read(&mut resumed, 0x32).await;
+        match version {
+            V4 => assert_eq!(&delivery[7..], [2]),
+            V5 => assert_eq!(&delivery[7..], [2, 0x0b, 42, 2]),
+        }
+        send(&mut resumed, 0x40, &delivery[5..7]).await;
+        unsubscribe(&mut resumed, version, GROUP).await;
+        for value in [3, 4] {
+            publish(&mut publisher, b"a/b", value).await;
+            assert_eq!(read(&mut first, 0x30).await.last(), Some(&value));
+        }
+        ping(&mut resumed).await;
+        ping(&mut other).await;
+        disconnect(&mut first).await;
+        disconnect(&mut resumed).await;
+        disconnect(&mut other).await;
+    }
+}
+
+#[tokio::test]
+async fn blocked_shared_group_resumes_on_ack_and_transfers_unread_work_on_unsubscribe() {
+    const GROUP: &str = "$share/g/c/d";
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let (mut first, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        let addr = match version {
+            V4 => listeners.v4,
+            V5 => listeners.v5,
+        };
+        let mut second = connect(addr, version, b't', true, false).await;
+        subscribe_filter(&mut first, version, GROUP, 1, None).await;
+        subscribe_filter(&mut second, version, GROUP, 0, None).await;
+        subscribe_filter(&mut second, version, "e/f", 0, None).await;
+
+        // Stop sending private data to the first member but keep its window full.
+        subscribe_filter(&mut first, version, "a/b", 1, None).await;
+        let first_acks = fill_publish_window(&mut publisher, &mut first, window).await;
+        unsubscribe(&mut first, version, "a/b").await;
+        subscribe_filter(&mut second, version, "a/b", 1, None).await;
+        let second_acks = fill_publish_window(&mut publisher, &mut second, 100).await;
+        publish(&mut publisher, b"a/b", 9).await;
+
+        for value in [1, 2] {
+            publish(&mut publisher, b"c/d", value).await;
+        }
+        publish(&mut publisher, b"e/f", 4).await;
+        let other = read(&mut second, 0x30).await;
+        assert_eq!(&other[..5], b"\x00\x03e/f");
+        assert_eq!(other.last(), Some(&4));
+
+        // One slot lets the first member advance the shared cursor. The
+        // second member needs no quota or inbound packet to take its turn.
+        first.write_all(&first_acks[..4]).await.unwrap();
+        let one = read(&mut first, 0x32).await;
+        assert_eq!(&one[..5], b"\x00\x03c/d");
+        assert_eq!(one.last(), Some(&1));
+        assert_eq!(read(&mut second, 0x30).await.last(), Some(&2));
+
+        // The first member is selected again and still has no free slot.
+        publish(&mut publisher, b"c/d", 3).await;
+        unsubscribe(&mut first, version, GROUP).await;
+        assert_eq!(read(&mut second, 0x30).await.last(), Some(&3));
+        second.write_all(&second_acks[..4]).await.unwrap();
+        assert_eq!(read(&mut second, 0x32).await.last(), Some(&9));
+        ping(&mut first).await;
+        ping(&mut second).await;
+    }
+}
+
+#[tokio::test]
 async fn replacing_a_caught_up_filter_keeps_unrelated_qos0_flowing() {
     let listeners = start().await;
     let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
@@ -866,6 +960,196 @@ async fn replacing_a_caught_up_filter_keeps_unrelated_qos0_flowing() {
         }
         subscriber.write_all(&acks).await.unwrap();
         disconnect(&mut subscriber).await;
+    }
+}
+
+#[tokio::test]
+async fn quota_blocked_replay_allows_unrelated_qos0_and_resumes_on_puback() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+        subscribe_filter(&mut subscriber, version, "c/d", 0, None).await;
+        // The live retained publication is the last unacknowledged delivery.
+        let mut acks = fill_publish_window(&mut publisher, &mut subscriber, window - 1).await;
+        retain(&mut publisher, b'b').await;
+        let live = read(&mut subscriber, 0x32).await;
+        acks.extend([0x40, 2, live[5], live[6]]);
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+
+        // Do not send any subscriber control traffic between these wakeups.
+        for value in [1, 2] {
+            publish(&mut publisher, b"c/d", value).await;
+            let delivery = read(&mut subscriber, 0x30).await;
+            assert_eq!(&delivery[..5], b"\x00\x03c/d");
+            assert_eq!(delivery.last(), Some(&value));
+        }
+
+        subscriber.write_all(&acks[..4]).await.unwrap();
+        let replay = read(&mut subscriber, 0x33).await;
+        assert_eq!(&replay[..5], b"\x00\x03a/b");
+        assert_eq!(replay.last(), Some(&b'b'));
+        subscriber.write_all(&acks[4..]).await.unwrap();
+        send(&mut subscriber, 0x40, &replay[5..7]).await;
+        ping(&mut subscriber).await;
+    }
+}
+
+#[tokio::test]
+async fn deferred_replays_keep_fifo_order_when_the_first_filter_is_downgraded() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+        let acks = fill_publish_window(&mut publisher, &mut subscriber, window).await;
+        for (topic, filter) in [(b'c', "a/c"), (b'd', "a/d")] {
+            retain(&mut publisher, topic).await;
+            subscribe_filter(&mut subscriber, version, filter, 1, None).await;
+        }
+        let options = match version {
+            V4 => 0,
+            V5 => 0x20, // No new replay.
+        };
+        subscribe_filter(&mut subscriber, version, "a/c", options, None).await;
+        ping(&mut subscriber).await;
+
+        subscriber.write_all(&acks[..4]).await.unwrap();
+        let first = read(&mut subscriber, 0x33).await;
+        assert_eq!(first.last(), Some(&b'c'));
+        if matches!(version, V4) {
+            // The replacement also requested a new QoS 0 replay.
+            assert_eq!(read(&mut subscriber, 0x31).await.last(), Some(&b'c'));
+        }
+        send(&mut subscriber, 0x40, &first[5..7]).await;
+        assert_eq!(read(&mut subscriber, 0x33).await.last(), Some(&b'd'));
+    }
+}
+
+#[tokio::test]
+async fn eviction_releases_a_deferred_qos0_replay_without_an_ack() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+        subscribe_filter(&mut subscriber, version, "r/+", 1, None).await;
+        let acks = fill_publish_window(&mut publisher, &mut subscriber, window).await;
+
+        // Replace an already deferred live request. Its QoS 0 snapshot must
+        // wait behind the unread records, but only while they still exist.
+        publish(&mut publisher, b"r/x", 1).await;
+        send(&mut publisher, 0x31, b"\x00\x03r/xR").await;
+        ping(&mut publisher).await;
+        subscribe_filter(&mut subscriber, version, "r/+", 1, None).await;
+
+        // Five 900-byte payloads fill each of the four 4 KiB segments.
+        // The next append evicts the first segment and crosses the snapshot.
+        let mut body = b"\x00\x03r/y\x00\x07".to_vec();
+        body.extend([2; 900]);
+        for segment in 0..4 {
+            if segment == 1 {
+                // First live record that will survive eviction.
+                publish(&mut publisher, b"r/y", 4).await;
+            }
+            for _ in 0..5 {
+                send(&mut publisher, 0x32, &body).await;
+                assert_eq!(read(&mut publisher, 0x40).await, [0, 7]);
+            }
+        }
+        ping(&mut subscriber).await;
+        publish(&mut publisher, b"r/y", 3).await;
+        let replay = read(&mut subscriber, 0x31).await;
+        assert_eq!(&replay[..5], b"\x00\x03r/x");
+        assert_eq!(replay.last(), Some(&b'R'));
+        ping(&mut subscriber).await;
+
+        subscriber.write_all(&acks[..4]).await.unwrap();
+        let live = read(&mut subscriber, 0x32).await;
+        assert_eq!(&live[..5], b"\x00\x03r/y");
+        assert_eq!(live.last(), Some(&4));
+    }
+}
+
+#[tokio::test]
+async fn deferred_wildcard_replay_wakes_on_expiry_without_an_ack() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let mut source = connect(listeners.v5, V5, b'r', true, false).await;
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        subscribe_filter(&mut subscriber, version, "a/b", 1, None).await;
+        let _acks = fill_publish_window(&mut publisher, &mut subscriber, window).await;
+
+        // Discover the wildcard traversal order before updating the first
+        // value in place. Neither the hash seed nor topic ordering is fixed.
+        for topic in *b"xy" {
+            send(&mut source, 0x31, &[0, 3, b'r', b'/', topic, 0, topic]).await;
+        }
+        ping(&mut source).await;
+        subscribe_filter(&mut subscriber, version, "r/+", 0, None).await;
+        let first = read(&mut subscriber, 0x31).await[4];
+        let second = read(&mut subscriber, 0x31).await;
+        unsubscribe(&mut subscriber, version, "r/+").await;
+
+        // QoS 1, Message Expiry Interval one second.
+        send(
+            &mut source,
+            0x33,
+            &[0, 3, b'r', b'/', first, 0, 1, 5, 2, 0, 0, 0, 1, first],
+        )
+        .await;
+        assert_eq!(read(&mut source, 0x40).await, [0, 1]);
+        subscribe_filter(&mut subscriber, version, "r/+", 1, None).await;
+        ping(&mut subscriber).await;
+        // Clear the store's expiry timer. The snapshot must wake on its own.
+        send(&mut source, 0x31, &[0, 3, b'r', b'/', first, 0]).await;
+        ping(&mut source).await;
+        assert_eq!(read(&mut subscriber, 0x31).await, second);
+    }
+}
+
+#[tokio::test]
+async fn deferred_live_requests_can_be_downgraded_or_unsubscribed() {
+    for version in [V4, V5] {
+        let listeners = start().await;
+        let mut publisher = connect(listeners.v4, V4, b'p', true, false).await;
+        let (mut subscriber, window) = match version {
+            V4 => (connect(listeners.v4, V4, b's', true, false).await, 100),
+            V5 => (limited(listeners.v5, 1, false).await, 1),
+        };
+        for filter in ["a/b", "c/d"] {
+            subscribe_filter(&mut subscriber, version, filter, 1, None).await;
+        }
+        let acks = fill_publish_window(&mut publisher, &mut subscriber, window).await;
+        publish(&mut publisher, b"a/b", 1).await;
+        publish(&mut publisher, b"c/d", 2).await;
+        ping(&mut subscriber).await;
+
+        unsubscribe(&mut subscriber, version, "a/b").await;
+        subscribe_filter(&mut subscriber, version, "c/d", 0, None).await;
+        let delivery = read(&mut subscriber, 0x30).await;
+        assert_eq!(&delivery[..5], b"\x00\x03c/d");
+        assert_eq!(delivery.last(), Some(&2));
+        subscriber.write_all(&acks).await.unwrap();
+        ping(&mut subscriber).await;
+        // A new delivery after quota returns must be the next packet.
+        publish(&mut publisher, b"c/d", 3).await;
+        assert_eq!(read(&mut subscriber, 0x30).await.last(), Some(&3));
+        ping(&mut subscriber).await;
     }
 }
 

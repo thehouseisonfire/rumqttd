@@ -188,6 +188,7 @@ impl Router {
             .into_iter()
             .chain(self.graveyard.next_deadline())
             .chain(self.datalog.next_retained_deadline())
+            .chain(self.scheduler.next_replay_deadline())
             .min()
     }
 
@@ -202,6 +203,12 @@ impl Router {
             }
             self.datalog
                 .expire_retained(now, MAX_RETAINED_EXPIRATIONS_PER_TURN);
+            for _ in 0..MAX_RETAINED_EXPIRATIONS_PER_TURN {
+                let Some(id) = self.scheduler.expire_replay(now) else {
+                    break;
+                };
+                self.connections[id].pending_retained -= 1;
+            }
         }
         if self.consume().is_none() && self.draining_disconnects.len() == 0 {
             let (id, data) = match self.next_deadline() {
@@ -460,7 +467,7 @@ impl Router {
                 .reschedule(connection_id, ScheduleReason::Init);
         } else {
             // No subscription or replay work until the first client packet.
-            self.scheduler.trackers[connection_id].pause(PauseReason::Caughtup);
+            self.scheduler.trackers[connection_id].pause(PauseReason::Idle);
         }
     }
 
@@ -520,8 +527,8 @@ impl Router {
         let mut tracker = self.scheduler.remove(id);
         self.connection_map.remove(&client_id);
         let ackslog = self.ackslog.remove(id);
-        // Scheduled requests are already in the tracker. Collect the rest
-        // from the logs this connection actually subscribed to.
+        // Scheduled requests are already in the tracker. Recover the rest
+        // from their logs and shared groups before removing membership.
         for filter in &connection.subscriptions {
             if let Some(request) = self.take_parked(id, filter) {
                 tracker.data_requests.push_back(request);
@@ -729,15 +736,15 @@ impl Router {
                             reasons.push(UnsubAckReason::NoSubscriptionExisted);
                             continue;
                         };
-                        self.unregister_filter(id, filter);
-                        self.ibufs[id].meter.unregister_subscription(filter);
-                        if let Some(request) = self.scheduler.trackers[id]
-                            .data_requests
-                            .remove(&path)
+                        if let Some(request) = self
+                            .scheduler
+                            .remove_request(id, &path)
                             .or_else(|| self.take_unscheduled(id, &path))
                         {
                             self.connections[id].pending_retained -= request.retained.len();
                         }
+                        self.unregister_filter(id, filter);
+                        self.ibufs[id].meter.unregister_subscription(filter);
                         reasons.push(UnsubAckReason::Success);
                     }
                     self.ackslog[id].unsuback(UnsubAck {
@@ -871,15 +878,8 @@ impl Router {
                 .reschedule(id, ScheduleReason::ControlResponse);
         }
 
-        // Notify waiting consumers only if there is publish data. During
-        // subscription, data request is added to data waiter. With out this
-        // if condition, connection will be woken up even during subscription
         if new_data {
-            // Prepare all the consumers which are waiting for new data
-            while let Some((id, request)) = self.notifications.pop_front() {
-                self.scheduler.track(id, request);
-                self.scheduler.reschedule(id, ScheduleReason::FreshData);
-            }
+            self.wake_consumers();
         }
 
         // Incase BytesMut represents 10 packets, publish error/diconnect event
@@ -887,6 +887,28 @@ impl Router {
         // 1 - 4. Hence we use a flag instead of diconnecting immediately
         if disconnect {
             self.handle_disconnection(id, disconnect_reason);
+        }
+    }
+
+    fn wake_consumers(&mut self) {
+        while let Some((id, request)) = self.notifications.pop_front() {
+            self.scheduler.track(id, request);
+            self.scheduler.reschedule(id, ScheduleReason::FreshData);
+        }
+        // Quota waiters are not parked on the log. Rotation can remove all
+        // live records ahead of a replay without freeing a single send slot.
+        for (idx, filter, head) in self.datalog.drain_evictions() {
+            while let Some((id, previous)) =
+                self.scheduler.advance_evicted_replay(idx, filter, head)
+            {
+                log_cursor_jump(
+                    &mut self.alertlog,
+                    &self.obufs[id].client_id,
+                    filter,
+                    previous,
+                    head,
+                );
+            }
         }
     }
 
@@ -922,21 +944,29 @@ impl Router {
             }
         }
         if let Some(group) = self.shared_subscriptions.get_mut(filter) {
+            let selected = group.current_client() == Some(id);
             group.remove_client(id);
             if group.is_empty() {
                 self.shared_subscriptions.remove(filter);
+            } else if selected {
+                activate_shared_member(group, &mut self.datalog, &mut self.scheduler);
             }
         }
     }
 
     fn take_parked(&mut self, id: ConnectionId, filter: &Arc<str>) -> Option<DataRequest> {
+        if let Some(group) = self.shared_subscriptions.get_mut(filter.as_ref())
+            && let Some(request) = group.take_waiting(id)
+        {
+            return Some(request);
+        }
         self.datalog
             .waiters_mut(topic_filter(filter))?
             .remove(id, filter)
     }
 
-    // A request outside the scheduler is parked or was woken by a
-    // PUBLISH earlier in this batch of device packets.
+    // A request outside the scheduler waits on its group or log, or was
+    // woken by a PUBLISH earlier in this batch of device packets.
     fn take_unscheduled(&mut self, id: ConnectionId, filter: &Arc<str>) -> Option<DataRequest> {
         self.take_parked(id, filter).or_else(|| {
             let pos = self
@@ -986,12 +1016,19 @@ impl Router {
         // Scheduled requests keep their place even when a replay is due.
         // Parked requests only need scheduling if there is a replay to send.
         if let Some(path) = existing {
-            let mut request = self.scheduler.trackers[id].data_requests.get_mut(path);
+            let mut request =
+                self.scheduler
+                    .request_for_replacement(id, path, filter.qos, snapshot.front());
             if request.is_none() && snapshot.is_empty() {
                 request = self
-                    .datalog
-                    .waiters_mut(topic_filter(path))
-                    .and_then(|waiters| waiters.get_mut(id, path));
+                    .shared_subscriptions
+                    .get_mut(path.as_ref())
+                    .and_then(|group| group.waiting_mut(id))
+                    .or_else(|| {
+                        self.datalog
+                            .waiters_mut(topic_filter(path))
+                            .and_then(|waiters| waiters.get_mut(id, path))
+                    });
             }
             if let Some(request) = request {
                 request.replace_subscription(
@@ -1066,73 +1103,57 @@ impl Router {
 
         let connection = &mut self.connections[id];
 
-        // Keep track of temporarily skipped DataRequest
-        // NOTE: VecDeque::new() doesn't allocate memory until elements are pushed
-        let mut skipped_requests: VecDeque<DataRequest> = VecDeque::new();
-
-        // A new connection's tracker is always initialized with acks request.
-        // A subscribe will register data request.
-        // So a new connection is always scheduled with at least one request
         for _ in 0..MAX_SCHEDULE_ITERATIONS {
-            let mut request = match requests.pop_front() {
-                // Handle next data or acks request
-                Some(request) => request,
-                // No requests in the queue. This implies that consumer data and
-                // acks are completely caught up. Pending requests are registered
-                // in waiters and awaiting new notifications (device or replica data)
-                None => {
-                    if skipped_requests.is_empty() {
-                        // if no requests is in skip list, that means
-                        // we have nothing left to process, i.e. we caughtup
-                        self.scheduler.pause(id, PauseReason::Caughtup);
-                        return Some(());
-                    }
-                    break;
-                }
+            // Retransmissions already had first claim on the quota. Give
+            // remaining slots to deferred requests in their original order.
+            let deferred = if outgoing.free_slots() > 0 {
+                self.scheduler.pop_deferred(id)
+            } else {
+                None
+            };
+            let Some(mut request) = deferred.or_else(|| requests.pop_front()) else {
+                self.scheduler.pause(id, PauseReason::Idle);
+                return Some(());
             };
 
-            let shared_group = self.shared_subscriptions.get_mut(request.filter.as_ref());
+            // Only the selected member reads the shared cursor or needs a
+            // quota slot. Other filters on this connection can keep running.
+            let mut shared = self.shared_subscriptions.get_mut(request.filter.as_ref());
+            if let Some(group) = &mut shared
+                && group.current_client() != Some(id)
+            {
+                group.park(id, request);
+                continue;
+            }
 
-            match forward_device_data(
-                id,
+            let status = forward_device_data(
                 &mut request,
                 datalog,
                 outgoing,
                 alertlog,
                 connection,
-                shared_group,
-            ) {
-                ConsumeStatus::BufferFull => {
-                    requests.push_back(request);
-                    self.scheduler.pause(id, PauseReason::Busy);
-                    break;
+                shared.as_deref_mut(),
+            );
+            if let Some(group) = shared
+                && group.current_client() != Some(id)
+            {
+                group.park(id, request);
+                activate_shared_member(group, datalog, &mut self.scheduler);
+            } else {
+                match status {
+                    ConsumeStatus::BufferFull | ConsumeStatus::PartialRead => {
+                        requests.push_back(request)
+                    }
+                    ConsumeStatus::InflightFull => self.scheduler.defer(id, request),
+                    ConsumeStatus::FilterCaughtup => datalog.park(id, request),
                 }
-                ConsumeStatus::InflightFull => {
-                    requests.push_back(request);
-                    self.scheduler.pause(id, PauseReason::InflightFull);
-                    break;
-                }
-                ConsumeStatus::FilterCaughtup => {
-                    let filter = request.filter.as_ref();
-                    trace!(filter, "Filter caughtup {filter}, parking connection");
-
-                    // When all the data in the log is caught up, current request is
-                    // registered in waiters and not added back to the tracker. This
-                    // ensures that tracker.next() stops when all the requests are done
-                    datalog.park(id, request);
-                }
-                ConsumeStatus::PartialRead => {
-                    requests.push_back(request);
-                }
-                ConsumeStatus::SkipRequest => {
-                    skipped_requests.push_back(request);
-                }
+            }
+            if matches!(status, ConsumeStatus::BufferFull) {
+                self.scheduler.pause(id, PauseReason::Busy);
+                break;
             }
         }
 
-        for request in skipped_requests {
-            requests.push_back(request);
-        }
         self.scheduler.finish_turn(id, requests);
         Some(())
     }
@@ -1165,13 +1186,7 @@ impl Router {
             #[cfg(feature = "validate-tenant-prefix")]
             pending.tenant_prefix.as_deref(),
         ) {
-            Ok(_offset) => {
-                // Prepare all the consumers which are waiting for new data
-                while let Some((id, request)) = self.notifications.pop_front() {
-                    self.scheduler.track(id, request);
-                    self.scheduler.reschedule(id, ScheduleReason::FreshData);
-                }
-            }
+            Ok(_) => self.wake_consumers(),
             Err(e) => {
                 // Disconnect on bad publishes
                 error!(
@@ -1248,6 +1263,17 @@ fn prepare_publish(
         validate_and_set_topic_alias(publish, connection, alias)?;
     }
     Ok(())
+}
+
+fn log_cursor_jump(
+    alertlog: &mut AlertLog,
+    client_id: &str,
+    filter: &str,
+    previous: Offset,
+    start: Offset,
+) {
+    warn!(request_cursor = ?previous, start_cursor = ?start, filter, "Read cursor jumped");
+    alertlog.log(alert::cursorjump(client_id, filter, 0));
 }
 
 fn append_publish(
@@ -1330,6 +1356,28 @@ fn ack_device_data(ackslog: &mut AckLog, outgoing: &mut Outgoing) -> bool {
     true
 }
 
+// A newly selected member may already be scheduled (e.g. a new subscriber).
+// Otherwise move only its request to the log or the scheduler.
+fn activate_shared_member(
+    group: &mut SharedGroup,
+    datalog: &mut DataLog,
+    scheduler: &mut Scheduler,
+) {
+    let Some(id) = group.current_client() else {
+        return;
+    };
+    let Some(mut request) = group.take_waiting(id) else {
+        return;
+    };
+    request.cursor = group.cursor;
+    if datalog.is_caught_up(request.filter_idx, group.cursor) {
+        datalog.park(id, request);
+    } else {
+        scheduler.track(id, request);
+        scheduler.reschedule(id, ScheduleReason::FreshData);
+    }
+}
+
 enum ConsumeStatus {
     /// Limit for publishes on outgoing channel reached
     BufferFull,
@@ -1339,19 +1387,11 @@ enum ConsumeStatus {
     FilterCaughtup,
     /// Some publishes on topic have been forwarded
     PartialRead,
-    /// Use to indicate we want to skip the datareqest
-    /// for shared subscriptions
-    SkipRequest,
 }
 
-/// Sweep datalog from offset in DataRequest and updates DataRequest
-/// for next sweep. Returns (busy, caughtup) status
-/// Returned arguments:
-/// 1. `busy`: whether the data request was completed or not.
-/// 2. `done`: whether the connection was busy or not.
-/// 3. `inflight_full`: whether the inflight requests were completely filled
+/// Forward one batch for this request. A full send window defers the
+/// request, while a full transport buffer pauses the entire connection.
 fn forward_device_data(
-    id: ConnectionId,
     request: &mut DataRequest,
     datalog: &mut DataLog,
     outgoing: &mut Outgoing,
@@ -1400,7 +1440,9 @@ fn forward_device_data(
             let expired = delivery.data.expiry.expired(now);
             if !expired && delivery.qos != QoS::AtMostOnce {
                 if slots == 0 {
-                    if publishes.is_empty() {
+                    // Commit a cursor jump caused by eviction before deferring.
+                    // The scheduler uses this cursor to identify the blocker.
+                    if publishes.is_empty() && cursor == request.cursor {
                         return ConsumeStatus::InflightFull;
                     }
                     break;
@@ -1426,8 +1468,7 @@ fn forward_device_data(
         } else {
             let slots = outgoing.free_slots();
             if slots == 0 {
-                // A replacement can reschedule a parked filter. Pausing the
-                // whole connection here would also block unrelated QoS 0.
+                // A caught-up filter can wait on the log without a quota slot.
                 if request.retained.is_empty() && datalog.is_caught_up(request.filter_idx, cursor) {
                     return ConsumeStatus::FilterCaughtup;
                 }
@@ -1464,32 +1505,14 @@ fn forward_device_data(
         }
     };
 
-    if let Some(ref shared_group) = shared_group {
-        let skip_current_client = Some(id) != shared_group.current_client();
-
-        if skip_current_client {
-            return if caughtup {
-                ConsumeStatus::FilterCaughtup
-            } else {
-                ConsumeStatus::SkipRequest
-            };
-        }
-    }
-
     if start != request.cursor {
-        let error = format!(
-            "Read cursor start jumped from {:?} to {:?} on {}",
-            request.cursor, start, request.filter
+        log_cursor_jump(
+            alertlog,
+            &outgoing.client_id,
+            &request.filter,
+            request.cursor,
+            start,
         );
-
-        warn!(
-            request_cursor = ?request.cursor,
-            start_cursor = ?start,
-            error
-        );
-
-        let alert = alert::cursorjump(&outgoing.client_id, &request.filter, 0);
-        alertlog.log(alert);
     }
 
     trace!(
@@ -1736,17 +1759,22 @@ mod registration_tests {
         )
     }
 
-    fn registered_router(v5: bool) -> (Router, RemoteRegistration) {
-        let mut router = router();
+    fn register_client(router: &mut Router, name: &str, v5: bool) -> RemoteRegistration {
         let (tx, rx) = bounded(1);
         let mut cx = Context::from_waker(Waker::noop());
-        let mut setup = std::pin::pin!(LinkBuilder::new("client", tx).build_remote(v5, deadline()));
+        let mut setup = std::pin::pin!(LinkBuilder::new(name, tx).build_remote(v5, deadline()));
         assert!(setup.as_mut().poll(&mut cx).is_pending());
         let (id, event) = rx.try_recv().unwrap();
         router.events(id, event);
         let Poll::Ready(Ok(link)) = setup.poll(&mut cx) else {
             panic!("expected registration");
         };
+        link
+    }
+
+    fn registered_router(v5: bool) -> (Router, RemoteRegistration) {
+        let mut router = router();
+        let link = register_client(&mut router, "client", v5);
         (router, link)
     }
 
@@ -1797,6 +1825,131 @@ mod registration_tests {
                 [(b'x', true), (b'y', false), (b'y', true), (b'z', false)]
             );
             assert_eq!(router.connections[id].pending_retained, 0);
+        }
+    }
+
+    #[test]
+    fn shared_requests_sleep_while_the_selected_member_is_blocked() {
+        for strategy in [Strategy::RoundRobin, Strategy::Random, Strategy::Sticky] {
+            for v5 in [false, true] {
+                let mut router = router();
+                router.datalog.config.max_connections = 2;
+                router.datalog.config.max_outgoing_packet_count = 1;
+                router.datalog.config.shared_subscriptions_strategy = strategy.clone();
+                let first = register_client(&mut router, "first", v5);
+                let second = register_client(&mut router, "second", v5);
+                let a = first.rx.id();
+                let b = second.rx.id();
+                for (id, granted) in [(a, QoS::AtLeastOnce), (b, QoS::AtMostOnce)] {
+                    for (path, qos) in [("full", QoS::AtLeastOnce), ("$share/g/work", granted)] {
+                        let filter = protocol::Filter {
+                            path: path.into(),
+                            qos,
+                            nolocal: false,
+                            preserve_retain: false,
+                            retain_forward_rule: RetainForwardRule::Never,
+                        };
+                        router.prepare_filter(id, &filter, None);
+                    }
+                }
+                // Both members have a full send window and an unread private
+                // record. Only the selected member needs quota for shared work.
+                let slots = router.obufs[a].free_slots();
+                for (topic, count) in [("full", slots + 1), ("work", 2)] {
+                    for _ in 0..count {
+                        let mut publish = Publish::new(topic, "x", false);
+                        publish.qos = QoS::AtLeastOnce;
+                        router
+                            .datalog
+                            .append_publication((publish, None).into(), &mut router.notifications)
+                            .unwrap();
+                    }
+                }
+                assert!(
+                    (0..8).any(|_| router.consume().is_none()),
+                    "{strategy:?} never slept"
+                );
+                for id in [a, b] {
+                    assert_eq!(router.obufs[id].free_slots(), 0);
+                    assert_eq!(router.obufs[id].data_buffer.lock().len(), slots);
+                }
+                // Leaving the group hands off the backlog without another append.
+                router.handle_disconnection(a, None);
+                assert!((0..8).any(|_| router.consume().is_none()));
+                let data = router.obufs[b].data_buffer.lock();
+                assert_eq!(data.len(), slots + 2);
+                assert!(data.iter().skip(slots).all(|n| matches!(n,
+                    Notification::Forward(f) if f.publish.topic == "work" && f.publish.qos == QoS::AtMostOnce
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn quota_waiters_yield_across_turns_and_sleep_until_an_ack() {
+        for v5 in [false, true] {
+            let (mut router, link) = registered_router(v5);
+            let id = link.rx.id();
+            let slots = router.obufs[id].free_slots();
+            let blocked = MAX_SCHEDULE_ITERATIONS + 1;
+            // Exhaust the window, queue more blocked replays than fit in a
+            // turn, then put a runnable QoS 0 replay at the very end.
+            for n in 0..=slots + blocked {
+                let path = format!("a/{n}");
+                let mut retained = Publish::new(path.clone(), "value".into(), true);
+                retained.qos = QoS::AtLeastOnce;
+                router
+                    .datalog
+                    .append_publication((retained, None).into(), &mut router.notifications)
+                    .unwrap();
+                let filter = protocol::Filter {
+                    path,
+                    qos: if n == slots + blocked {
+                        QoS::AtMostOnce
+                    } else {
+                        QoS::AtLeastOnce
+                    },
+                    nolocal: false,
+                    preserve_retain: false,
+                    retain_forward_rule: RetainForwardRule::OnEverySubscribe,
+                };
+                router.prepare_filter(id, &filter, None);
+            }
+            router.consume().unwrap();
+            assert!(router.connections[id].pending_retained >= blocked);
+            // Each delivered replay can take another turn to park on the log.
+            let budget = (2 * (slots + blocked + 1)).div_ceil(MAX_SCHEDULE_ITERATIONS);
+            assert!((0..=budget).any(|_| router.consume().is_none()));
+            assert_eq!(router.connections[id].pending_retained, blocked);
+            let pkid = {
+                let mut buffer = router.obufs[id].data_buffer.lock();
+                assert_eq!(buffer.len(), slots + 1);
+                let Some(Notification::Forward(last)) = buffer.back() else {
+                    panic!()
+                };
+                assert_eq!(last.publish.qos, QoS::AtMostOnce);
+                let Some(Notification::Forward(first)) = buffer.pop_front() else {
+                    panic!()
+                };
+                first.publish.pkid
+            };
+
+            link.tx.buffer().push_back(Packet::PubAck(
+                PubAck {
+                    pkid,
+                    reason: PubAckReason::Success,
+                },
+                None,
+            ));
+            router.handle_device_payload(id);
+            router.consume().unwrap();
+            assert!(router.consume().is_none());
+            assert_eq!(router.connections[id].pending_retained, blocked - 1);
+            let buffer = router.obufs[id].data_buffer.lock();
+            let Some(Notification::Forward(next)) = buffer.back() else {
+                panic!()
+            };
+            assert_eq!(next.publish.topic.as_ref(), format!("a/{slots}").as_bytes());
         }
     }
 

@@ -31,9 +31,12 @@ reused connection ID cannot affect the new owner.
 
 `Connection` is a struct used by `Router` to store all the metadata about a connection, as well as manage a QoS1 buffer for the same. `Connection` also holds onto the mpsc receiver which is used to notify the `RemoteLink` that are there some new notifications to send over to `Network`.
 
-## `Router::readyqueue`
+## `Scheduler::readyqueue`
 
-`Router::readyqueue` stores all the connections to which `Router` has some notifications to forward to, whether these are acks or publish messages.
+Each ready connection gets a turn to send acknowledgements and forward
+publications. The scheduler removes the connection from the queue while it
+runs. A shared delivery can wake another member during that turn. The
+scheduler requeues the original connection at the end if it is still ready.
 
 ## `DataRequest`
 
@@ -41,8 +44,8 @@ Each subscription has one `DataRequest` with its full filter, subscription
 identifier, granted QoS, log cursor and pending retained messages. Ordinary
 and shared subscriptions can read the same log while keeping separate requests.
 
-When a subscription is caught up, its request waits on the log in parking
-order. Replacing it without a retained replay updates the parked request in
+When an ordinary subscription is caught up, its request waits on the log in
+parking order. Replacing it without a retained replay updates the parked request in
 place. If a replay is due, the router returns the request to the scheduler.
 If a PUBLISH woke the request earlier in the same packet batch, the router
 reuses that request when scheduling the replacement.
@@ -93,34 +96,61 @@ live match over the remaining limit. The router tracks one deadline per
 expiring retained topic and removes up to 128 expired entries per router
 iteration. Replacing or clearing a retained value cancels its previous deadline.
 
-When the send window is full, a filter with no unread records or pending
-replays waits for its next append. Replacing that filter leaves unrelated
-QoS 0 subscriptions free to receive messages.
+When the send window is full, the scheduler moves requests that need a slot
+to a separate FIFO queue. Other filters can still deliver QoS 0 messages.
+A request keeps its cursor and replay order while it waits. A downgrade to
+QoS 0 lets the scheduler reconsider unread live data immediately. A replay
+that still needs quota keeps its original grant and its place in the FIFO.
+
+When live records block a deferred replay, the scheduler indexes the first
+snapshot by filter log and replay offset. On eviction it checks only the
+boundaries reached by the new log head. A QoS 0 replay can then proceed
+without an acknowledgement. A QoS 1 or 2 replay keeps its FIFO position
+and becomes eligible for expiry processing.
+
+The scheduler tracks the deadline of each expiring replay that blocks a
+request. These deadlines belong to the queued snapshots, so replacing or
+clearing a retained topic cannot cancel them. The router processes up to
+128 such expirations per iteration, returning one pending delivery slot per
+expired message. If another replay at the cursor still needs quota, the
+request keeps its place. Otherwise the scheduler wakes the connection to
+check for deliverable messages, even when no acknowledgement has arrived.
 
 Outgoing topic aliases belong to one network connection. Each alias maps to
 a concrete topic name, including for wildcard and shared subscriptions.
 Once the client's alias table is full, new topics travel with their full
 names. The broker saves full names for retransmission on a new connection.
 
-## `Tracker` (`Router::trackers`)
+## `Tracker`
 
-`Tracker` stores to current status of a given connection's `DataRequest`s. It has various unschedule flags, one if which is set whenever the connection is removed from the `Router::reaydqueue`, the reason for which in majority of cases is because the connection has caught up the with topic (`Tracker::caughtup_unschedule` flag is set in this case). Tracker also keeps all the `DataRequest`s for the given connection, as well as whether there are any pending acks for the connection in the `Router::ackslog`.
+The tracker goes idle when no request can make progress. A new publication
+can wake an idle connection without scanning requests waiting for quota.
+When an acknowledgement frees a slot, retransmissions have first priority,
+followed by deferred requests in FIFO order. A full transport buffer pauses
+the whole connection until the link signals that it can accept more data.
 
-## `Waiters` (`Router::datalog::native[<filter>].waiters`)
+The send quota belongs to the connection. On disconnect the router combines
+deferred and runnable requests before saving a persistent session. On resume
+it checks the requests against the new connection's quota.
 
-`Router::datalog`, for each valid topic, stores all the pending `DataRequest`s. Note that these data requests pending because the corresponding connection has caught up with the logs. These `DataRequest`s being here means that they are not stored in `Router::trackers` when `Tracker::caughtup_unschedule` is set.
+## Shared subscriptions
+
+Each group has one log cursor. Only the selected member can read from it
+or wait on the log for a new publication. The group holds the other
+members' requests by connection ID. If the selected member runs out of quota,
+the others can work on unrelated filters or go idle.
+
+Round-robin, random and sticky selection determine who reads next. When a
+delivery changes the selection, or the selected member leaves, the router
+schedules the next member if the log has unread records. Otherwise it parks
+that member on the log. Expired records advance the cursor without consuming
+a member's turn.
 
 ## `Router`
 
-`Router::run()` loops over `Router::run_inner()`, which:
-
-- if `Router::reaydqueue` is empty, blockingly wait over events receiver to prevent spinning in loop. There is nothing to send over to `RemoteLink`, and thus blocking here is fine.
-- if `Router::readyqueue` is not empty, parses 0-500 events from receiver. This means that if there are no events to be parsed, router moves on to sending notifications over to `RemoteLink`.
-
-`Router::consume(id: ConnectionId)` is the function where we for the given `id`:
-
-1. send all the pending acks
-2. send all the pending data, that is, all the messages from topics the connection has subscribed to, if any.
+`Router::run_inner` checks deadlines, processes incoming events in bounded
+batches and runs ready connections. When there is no work, the router sleeps
+until the next event or deadline.
 
 ### New Connection Event
 

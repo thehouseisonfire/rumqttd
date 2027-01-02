@@ -32,6 +32,10 @@ impl MessageExpiry {
         )
     }
 
+    pub fn deadline(self) -> Option<Instant> {
+        self.0
+    }
+
     pub fn expired(self, now: Instant) -> bool {
         self.0.is_some_and(|deadline| deadline <= now)
     }
@@ -101,6 +105,8 @@ impl Storage for PublishData {
 pub struct DataLog {
     pub config: RouterConfig,
     native: Slab<Data<PublishData>>,
+    /// Logs whose first available offset advanced during this packet batch.
+    evictions: Vec<FilterIdx>,
     /// Map of subscription filter name to filter index
     filter_indexes: HashMap<Filter, FilterIdx>,
     retained_publishes: HashMap<Topic, Arc<PublishData>>,
@@ -138,6 +144,7 @@ impl DataLog {
         Ok(DataLog {
             config,
             native,
+            evictions: Vec::new(),
             publish_filters,
             filter_indexes,
             retained_publishes,
@@ -239,7 +246,13 @@ impl DataLog {
             .expect("only nonempty matches are cached");
         let pkid = data.publish.pkid;
         let mut append = |idx: FilterIdx, item| {
-            let (offset, filter) = self.native[idx].append(item, notifications);
+            let data = &mut self.native[idx];
+            let head = data.log.first_offset().0;
+            let offset = data.append(item, notifications);
+            if data.log.first_offset().0 != head {
+                self.evictions.push(idx);
+            }
+            let filter = &data.filter;
             debug!(
                 pkid,
                 "Appended to commitlog: {}[{}, {})", filter, offset.0, offset.1
@@ -278,6 +291,14 @@ impl DataLog {
         };
 
         (filter_idx, data.log.next_offset())
+    }
+
+    pub fn drain_evictions(&mut self) -> impl Iterator<Item = (FilterIdx, &str, Offset)> {
+        let native = &self.native;
+        self.evictions.drain(..).map(move |idx| {
+            let data = &native[idx];
+            (idx, data.filter.as_str(), data.log.first_offset())
+        })
     }
 
     pub fn first_native_offset(&self, filter_idx: FilterIdx) -> Offset {
@@ -417,7 +438,7 @@ where
         &mut self,
         item: T,
         notifications: &mut VecDeque<(ConnectionId, DataRequest)>,
-    ) -> (Offset, &Filter) {
+    ) -> Offset {
         let size = item.size();
         let offset = self.log.append(item);
         self.waiters.wake(notifications);
@@ -425,7 +446,7 @@ where
         self.meter.count += 1;
         self.meter.total_size += size;
 
-        (offset, &self.filter)
+        offset
     }
 }
 

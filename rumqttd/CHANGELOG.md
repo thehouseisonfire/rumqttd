@@ -52,8 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publications with the replacement subscription identifier.
 - Send each replacement replay after unread publications already in the
   filter log and before publications received after the replacement.
-- Keep unrelated QoS 0 traffic flowing when a client replaces a caught-up
-  subscription with a full send window.
+- Keep unrelated QoS 0 traffic flowing when the send window is full, including
+  while retained replays or unread live messages wait for an acknowledgement.
+- Stop polling shared subscriptions while the selected member is blocked.
+  Hand off unread messages when the member advances the group or leaves.
+- Wake deferred subscriptions when a blocking retained message expires or
+  log eviction removes the last unread record preceding a retained replay.
+  Preserve replay order when a subscription downgrade leaves a replay blocked.
 - Update parked subscriptions in place when no replay is due. Index large
   queues on demand so repeated replacements preserve wake-up order without
   scanning every subscriber each time.
